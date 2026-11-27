@@ -31,9 +31,9 @@ app.UseMiddleware<AllowedIPMiddleware>();
 app.UseMiddleware<SameOriginCsrfMiddleware>();
 
 app.UseBlazorFrameworkFiles();
-app.MapStaticAssets();
-
 app.UseRouting();
+
+app.MapStaticAssets();
 app.MapRazorPages();
 app.MapControllers();
 app.MapFallbackToFile("index.html");

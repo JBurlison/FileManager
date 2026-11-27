@@ -85,5 +85,29 @@ namespace WebFileExplorer.Tests.Integration.Api
 
             Assert.AreEqual((int)System.Net.HttpStatusCode.Forbidden, response.Response.StatusCode);
         }
+
+        [TestMethod]
+        [TestCategory("Integration")]
+        public async Task FallbackIndexHtml_DoesNotContainUnreplacedFingerprintPlaceholders()
+        {
+            using var factory = new WebApplicationFactory<Program>();
+            _ = factory.CreateDefaultClient();
+
+            var httpContext = await factory.Server.SendAsync(context =>
+            {
+                context.Request.Path = "/";
+                context.Request.Method = HttpMethods.Get;
+                context.Connection.RemoteIpAddress = IPAddress.Loopback;
+            });
+
+            Assert.AreEqual(StatusCodes.Status200OK, httpContext.Response.StatusCode);
+            using var reader = new StreamReader(httpContext.Response.Body);
+            var html = await reader.ReadToEndAsync();
+
+            Assert.DoesNotContain("#[.{fingerprint}]", html, "Published/served index.html must not contain raw placeholder syntax.");
+            StringAssert.Contains(html, "_framework/blazor.webassembly.js");
+            StringAssert.Contains(html, "_content/Radzen.Blazor/Radzen.Blazor.js");
+            StringAssert.Contains(html, "js/fileExplorer.js");
+        }
     }
 }
