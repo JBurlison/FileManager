@@ -22,7 +22,6 @@ public class HomePhase8Tests : BunitContext
     {
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("open", _ => true).SetVoidResult();
-        JSInterop.SetupVoid("eval", _ => true).SetVoidResult();
 
         _clipboard = new ClipboardStateContainer();
         Services.AddSingleton(_clipboard);
@@ -33,29 +32,49 @@ public class HomePhase8Tests : BunitContext
         Services.AddScoped<ContextMenuService>();
     }
 
-    private IRenderedComponent<Home> SetupAndRender(Func<HttpRequestMessage, HttpResponseMessage>? mockHttpHandler = null)
+    private IRenderedComponent<Home> SetupAndRender(Func<HttpRequestMessage, Task<HttpResponseMessage>>? asyncHandler = null)
     {
-        Func<HttpRequestMessage, HttpResponseMessage> handler = req =>
+        var handler = new MockHttpMessageHandler(async req =>
         {
+            if (asyncHandler != null)
+            {
+                var custom = await asyncHandler(req);
+                if (custom != null)
+                {
+                    return custom;
+                }
+            }
+
             if (req.RequestUri?.PathAndQuery.Contains("api/fileexplorer/roots") == true)
                 return new HttpResponseMessage { StatusCode = HttpStatusCode.OK, Content = JsonContent.Create(new[] { new DriveItem("C:", "C:\\", 100, 100) }) };
-                
-            if (req.Method == HttpMethod.Get && req.RequestUri?.PathAndQuery.Contains("api/fileexplorer/list?path=C:%5C") == true)
-                return new HttpResponseMessage { StatusCode = HttpStatusCode.OK, Content = JsonContent.Create(new[] { new FileSystemItem("test.txt", "C:\\test.txt", FileSystemItemType.File, 10, DateTimeOffset.Now, false) }) };
 
-            if (mockHttpHandler != null)
-                return mockHttpHandler(req);
-                
-            return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("Not Founnd") };
-        };
+            if (req.RequestUri?.PathAndQuery.Contains("api/fileexplorer/recyclebin/capabilities") == true)
+                return new HttpResponseMessage { StatusCode = HttpStatusCode.OK, Content = JsonContent.Create(new RecycleBinCapabilities(true, false)) };
 
-        var httpClient = new HttpClient(new CustomMockHttpMessageHandler(handler))
-        {
-            BaseAddress = new Uri("http://localhost/")
-        };
-        Services.AddSingleton(httpClient);
+            if (req.Method == HttpMethod.Get && req.RequestUri?.PathAndQuery.Contains("api/fileexplorer/list") == true)
+                return new HttpResponseMessage
+                {
+                    StatusCode = HttpStatusCode.OK,
+                    Content = JsonContent.Create(new PagedResult<FileSystemItem>
+                    {
+                        Items = [new FileSystemItem("test.txt", "C:\\test.txt", FileSystemItemType.File, 10, DateTimeOffset.Now, false)],
+                        TotalCount = 1
+                    })
+                };
 
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        Services.AddSingleton(new HttpClient(handler) { BaseAddress = new Uri("http://localhost/") });
         return Render<Home>();
+    }
+
+    private static void NavigateToRoot(IRenderedComponent<Home> comp)
+    {
+        comp.WaitForState(() => comp.Markup.Contains("C:"));
+        comp.Find("#address-input").Change("C:\\");
+        comp.Find("button[title='Go']").Click();
+        comp.WaitForState(() => comp.FindComponents<RadzenDataGrid<FileSystemItem>>().Count > 0);
     }
 
     [TestMethod]
@@ -63,7 +82,7 @@ public class HomePhase8Tests : BunitContext
     {
         var comp = SetupAndRender();
         comp.WaitForState(() => comp.FindComponents<RadzenTextBox>().Count > 0);
-        
+
         var searchTextBoxes = comp.FindComponents<RadzenTextBox>();
         Assert.IsTrue(searchTextBoxes.Any(tb => tb.Instance.Placeholder == "Search..."));
     }
@@ -71,40 +90,36 @@ public class HomePhase8Tests : BunitContext
     [TestMethod]
     public async Task Search_UpdatesGridWithLocationColumn()
     {
-        // Search grid data
         bool searchCalled = false;
         var comp = SetupAndRender(req =>
         {
             if (req.RequestUri?.PathAndQuery.Contains("api/fileexplorer/search") == true)
             {
                 searchCalled = true;
-                return new HttpResponseMessage
+                return Task.FromResult(new HttpResponseMessage
                 {
                     StatusCode = HttpStatusCode.OK,
-                    Content = JsonContent.Create(new[]
+                    Content = JsonContent.Create(new PagedResult<FileSystemItem>
                     {
-                        new FileSystemItem("search_match.txt", "C:\\sub1\\search_match.txt", FileSystemItemType.File, 500, DateTimeOffset.Now, false)
+                        Items = [new FileSystemItem("search_match.txt", "C:\\sub1\\search_match.txt", FileSystemItemType.File, 500, DateTimeOffset.Now, false)],
+                        TotalCount = 1
                     })
-                };
+                });
             }
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
+            return Task.FromResult<HttpResponseMessage>(null!);
         });
 
-        comp.WaitForState(() => comp.FindComponents<RadzenDataGrid<FileSystemItem>>().Count > 0);
+        NavigateToRoot(comp);
 
-        // Click search button
-        // First we set properties normally
-        comp.Instance.GetType().GetField("_currentPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(comp.Instance, "C:\\");
-        comp.Instance.GetType().GetField("_searchInput", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(comp.Instance, "search_match");
-        comp.Render(); // rerender
+        comp.Find("#search-input").Change("search_match");
+        await comp.InvokeAsync(async () =>
+        {
+            var task = (Task)typeof(Home).GetMethod("PerformSearch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(comp.Instance, null)!;
+            await task;
+        });
 
-        var searchBtns = comp.FindComponents<RadzenButton>().Where(b => b.Instance.Icon == "search").ToList();
-        var performSearchTask = (Task)comp.Instance.GetType().GetMethod("PerformSearch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(comp.Instance, null)!;
-        await performSearchTask;
+        comp.WaitForState(() => searchCalled);
 
-        comp.WaitForState(() => searchCalled == true);
-
-        // Grid should have a DataGridColumn with Title='Location'
         var columns = comp.FindComponents<RadzenDataGridColumn<FileSystemItem>>();
         Assert.IsTrue(columns.Any(c => c.Instance.Title == "Location" || c.Instance.Title == "Path"));
     }
@@ -113,18 +128,17 @@ public class HomePhase8Tests : BunitContext
     public async Task CancelSearch_RestoresNormalView()
     {
         var comp = SetupAndRender();
-        
-        comp.WaitForState(() => comp.FindComponents<RadzenDataGrid<FileSystemItem>>().Count > 0);
+        NavigateToRoot(comp);
 
-        comp.Instance.GetType().GetField("_isSearching", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(comp.Instance, true);
+        typeof(Home).GetField("_isSearching", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(comp.Instance, true);
         comp.Render();
 
-        var cancelTask = comp.Instance.GetType().GetMethod("CancelSearch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(comp.Instance, null);
-        if (cancelTask is Task t) {
-            await t;
-        }
+        await comp.InvokeAsync(() =>
+        {
+            typeof(Home).GetMethod("CancelSearch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(comp.Instance, null);
+        });
 
-        var isSearching = (bool)comp.Instance.GetType().GetField("_isSearching", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(comp.Instance)!;
+        var isSearching = (bool)typeof(Home).GetField("_isSearching", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(comp.Instance)!;
         Assert.IsFalse(isSearching);
     }
 
@@ -137,34 +151,36 @@ public class HomePhase8Tests : BunitContext
         {
             if (req.RequestUri?.PathAndQuery.Contains("api/fileexplorer/search") == true)
             {
-                return searchCompletionSource.Task.Result;
+                return searchCompletionSource.Task;
             }
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
+            return Task.FromResult<HttpResponseMessage>(null!);
         });
 
-        comp.WaitForState(() => comp.FindComponents<RadzenDataGrid<FileSystemItem>>().Count > 0);
+        NavigateToRoot(comp);
 
-        comp.Instance.GetType().GetField("_currentPath", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(comp.Instance, "C:\\");
-        comp.Instance.GetType().GetField("_searchInput", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(comp.Instance, "search_match");
-        comp.Render();
+        comp.Find("#search-input").Change("search_match");
 
-        var searchTask = (Task)comp.Instance.GetType().GetMethod("PerformSearch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(comp.Instance, null)!;
-        
-        comp.Render();
-        var progressBars = comp.FindComponents<RadzenProgressBar>();
-        Assert.IsTrue(progressBars.Any(pb => pb.Instance.Mode == ProgressBarMode.Indeterminate));
+        Task searchTask = null!;
+        await comp.InvokeAsync(() =>
+        {
+            searchTask = (Task)typeof(Home).GetMethod("PerformSearch", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(comp.Instance, null)!;
+        });
+
+        comp.WaitForState(() => comp.FindComponents<RadzenProgressBar>().Any(pb => pb.Instance.Mode == ProgressBarMode.Indeterminate));
 
         searchCompletionSource.SetResult(new HttpResponseMessage
         {
             StatusCode = HttpStatusCode.OK,
-            Content = JsonContent.Create(new[] { new FileSystemItem("search_match.txt", "C:\\search_match.txt", FileSystemItemType.File, 500, DateTimeOffset.Now, false) })
+            Content = JsonContent.Create(new PagedResult<FileSystemItem>
+            {
+                Items = [new FileSystemItem("search_match.txt", "C:\\search_match.txt", FileSystemItemType.File, 500, DateTimeOffset.Now, false)],
+                TotalCount = 1
+            })
         });
 
-        await searchTask;
-        comp.Render();
-        
-        // After loading is complete, progress bar might still be there for something else but in this main area it should hide, or _isLoading is false
-        var isLoading = (bool)comp.Instance.GetType().GetField("_isLoading", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(comp.Instance)!;
+        await comp.InvokeAsync(async () => await searchTask);
+
+        var isLoading = (bool)typeof(Home).GetField("_isLoading", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(comp.Instance)!;
         Assert.IsFalse(isLoading);
     }
 }

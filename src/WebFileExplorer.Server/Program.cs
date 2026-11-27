@@ -4,19 +4,21 @@ using WebFileExplorer.Server.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.WebHost.ConfigureNetworkBindings(builder.Configuration, builder.Environment.IsDevelopment());
+var boundUrls = builder.WebHost.ConfigureNetworkBindings(builder.Configuration, builder.Environment.IsDevelopment());
 
 builder.Services.AddControllersWithViews();
 builder.Services.AddRazorPages();
 
 // Configure Explorer Options
 builder.Services.Configure<ExplorerOptions>(builder.Configuration.GetSection(ExplorerOptions.SectionName));
-builder.Services.AddTransient<IFileSystemProvider, FileSystemProvider>();
-builder.Services.AddTransient<IArchiveService, ArchiveService>();
-builder.Services.AddTransient<IWindowsShellService, WindowsShellService>();
-builder.Services.AddTransient<IRecycleBinService, RecycleBinService>();
+builder.Services.AddSingleton<IFileSystemProvider, FileSystemProvider>();
+builder.Services.AddSingleton<IArchiveService, ArchiveService>();
+builder.Services.AddSingleton<IWindowsShellService, WindowsShellService>();
+builder.Services.AddSingleton<IRecycleBinService, RecycleBinService>();
 
 var app = builder.Build();
+
+app.Logger.LogInformation("Binding to allowed local address(es): {Urls}", string.Join(", ", boundUrls));
 
 if (app.Environment.IsDevelopment())
 {
@@ -26,6 +28,7 @@ if (app.Environment.IsDevelopment())
 // IP allow-list must run before serving static client assets so unauthorized
 // callers cannot retrieve the Blazor WASM payload either.
 app.UseMiddleware<AllowedIPMiddleware>();
+app.UseMiddleware<SameOriginCsrfMiddleware>();
 
 app.UseBlazorFrameworkFiles();
 app.MapStaticAssets();

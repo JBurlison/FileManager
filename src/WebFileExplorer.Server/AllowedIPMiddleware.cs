@@ -1,9 +1,9 @@
 using System.Net;
-using System.Net.Sockets;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using WebFileExplorer.Server.Configuration;
 
 namespace WebFileExplorer.Server;
 
@@ -22,7 +22,7 @@ public sealed class AllowedIPMiddleware
     {
         _next = next;
         _logger = logger;
-        _allowList = new IpAllowList(GetAllowedPrefixes(configuration));
+        _allowList = new IpAllowList(NetworkBindingConfiguration.GetAllowedPrefixes(configuration));
         _allowLoopback = environment.IsDevelopment();
     }
 
@@ -51,22 +51,5 @@ public sealed class AllowedIPMiddleware
 
         _logger.LogWarning("Blocking request from remote IP address {RemoteIpAddress}.", remoteIp);
         context.Response.StatusCode = StatusCodes.Status403Forbidden;
-    }
-
-    private static string[] GetAllowedPrefixes(IConfiguration configuration)
-    {
-        var prefix = configuration["NetworkBinding:AllowedPrefix"];
-        if (!string.IsNullOrWhiteSpace(prefix))
-        {
-            return [prefix];
-        }
-
-        var prefixes = configuration.GetSection("NetworkBinding:AllowedPrefixes").Get<string[]>();
-        if (prefixes is { Length: > 0 })
-        {
-            return prefixes.Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
-        }
-
-        return [];
     }
 }

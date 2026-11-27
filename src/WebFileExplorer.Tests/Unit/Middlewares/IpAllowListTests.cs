@@ -44,6 +44,16 @@ public class IpAllowListTests
     }
 
     [TestMethod]
+    public void LegacyPrefixWithoutTrailingDelimiter_IsIgnoredToPreventOvermatching()
+    {
+        var list = new IpAllowList(new[] { "10.1" });
+
+        Assert.IsTrue(list.IsEmpty);
+        Assert.IsFalse(list.Matches(IPAddress.Parse("10.10.0.1")));
+        Assert.IsFalse(list.Matches(IPAddress.Parse("10.1.0.1")));
+    }
+
+    [TestMethod]
     public void IPv4MappedIPv6_IsNormalizedBeforeMatching()
     {
         var list = new IpAllowList(new[] { "10.0.0.0/24" });

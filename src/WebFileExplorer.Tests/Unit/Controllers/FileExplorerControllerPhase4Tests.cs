@@ -10,33 +10,34 @@ namespace WebFileExplorer.Tests.Unit.Controllers;
 [TestClass]
 public class FileExplorerControllerPhase4Tests
 {
-    private Mock<IFileSystemProvider>? _providerMock;
-    private Mock<IArchiveService>? _archiveServiceMock;
-    private Mock<ILogger<FileExplorerController>>? _loggerMock;
-    private FileExplorerController? _controller;
+    private Mock<IFileSystemProvider> _providerMock = null!;
+    private Mock<IArchiveService> _archiveServiceMock = null!;
+    private Mock<IRecycleBinService> _recycleBinMock = null!;
+    private Mock<ILogger<FileExplorerController>> _loggerMock = null!;
+    private FileExplorerController _controller = null!;
 
     [TestInitialize]
     public void Setup()
     {
         _providerMock = new Mock<IFileSystemProvider>();
         _archiveServiceMock = new Mock<IArchiveService>();
+        _recycleBinMock = new Mock<IRecycleBinService>();
+        _recycleBinMock.Setup(r => r.IsSupported).Returns(true);
+        _recycleBinMock.Setup(r => r.MoveToRecycleBin(It.IsAny<string>())).Returns(true);
         _loggerMock = new Mock<ILogger<FileExplorerController>>();
-        _controller = new FileExplorerController(_providerMock.Object, _archiveServiceMock.Object, WebFileExplorer.Tests.Unit.Controllers.MockHelper.GetMockRecycleBinService(), _loggerMock.Object);
+        _controller = new FileExplorerController(_providerMock.Object, _archiveServiceMock.Object, _recycleBinMock.Object, _loggerMock.Object);
     }
 
     [TestMethod]
     public async Task CreateFolder_ValidParameters_ReturnsOk()
     {
-        // Arrange
-        var item = new FileSystemItem(@"C:\Parent\New Folder", "New Folder", FileSystemItemType.Folder, 0, DateTime.Now, false);
+        var item = new FileSystemItem("New Folder", @"C:\Parent\New Folder", FileSystemItemType.Folder, 0, DateTime.Now, false);
         var expectedResult = Result<FileSystemItem>.Success(item);
-        _providerMock!.Setup(p => p.CreateFolderAsync(@"C:\Parent", "New Folder", It.IsAny<CancellationToken>()))
+        _providerMock.Setup(p => p.CreateFolderAsync(@"C:\Parent", "New Folder", It.IsAny<CancellationToken>()))
             .ReturnsAsync(expectedResult);
 
-        // Act
-        var result = await _controller!.CreateFolder(@"C:\Parent", "New Folder");
+        var result = await _controller.CreateFolder(@"C:\Parent", "New Folder");
 
-        // Assert
         var okResult = result.Result as OkObjectResult;
         Assert.IsNotNull(okResult);
         Assert.AreEqual(200, okResult.StatusCode);
@@ -46,10 +47,8 @@ public class FileExplorerControllerPhase4Tests
     [TestMethod]
     public async Task CreateFolder_EmptyParentPath_ReturnsBadRequest()
     {
-        // Act
-        var result = await _controller!.CreateFolder("", "New Folder");
+        var result = await _controller.CreateFolder("", "New Folder");
 
-        // Assert
         var badRequest = result.Result as BadRequestObjectResult;
         Assert.IsNotNull(badRequest);
         Assert.AreEqual(400, badRequest.StatusCode);
@@ -58,16 +57,13 @@ public class FileExplorerControllerPhase4Tests
     [TestMethod]
     public async Task Rename_ValidParameters_ReturnsOk()
     {
-        // Arrange
-        var item = new FileSystemItem(@"C:\Parent\Renamed", "Renamed", FileSystemItemType.Folder, 0, DateTime.Now, false);
+        var item = new FileSystemItem("Renamed", @"C:\Parent\Renamed", FileSystemItemType.Folder, 0, DateTime.Now, false);
         var expectedResult = Result<FileSystemItem>.Success(item);
-        _providerMock!.Setup(p => p.RenameAsync(@"C:\Parent\Original", "Renamed", It.IsAny<CancellationToken>()))
+        _providerMock.Setup(p => p.RenameAsync(@"C:\Parent\Original", "Renamed", It.IsAny<CancellationToken>()))
             .ReturnsAsync(expectedResult);
 
-        // Act
-        var result = await _controller!.Rename(@"C:\Parent\Original", "Renamed");
+        var result = await _controller.Rename(@"C:\Parent\Original", "Renamed");
 
-        // Assert
         var okResult = result.Result as OkObjectResult;
         Assert.IsNotNull(okResult);
         Assert.AreEqual(200, okResult.StatusCode);
@@ -77,15 +73,12 @@ public class FileExplorerControllerPhase4Tests
     [TestMethod]
     public async Task Delete_ValidPath_ReturnsOk()
     {
-        // Arrange
         var expectedResult = Result.Success();
-        _providerMock!.Setup(p => p.DeleteAsync(@"C:\Parent\ToDelete", It.IsAny<CancellationToken>()))
+        _providerMock.Setup(p => p.DeleteAsync(@"C:\Parent\ToDelete", It.IsAny<CancellationToken>()))
             .ReturnsAsync(expectedResult);
 
-        // Act
-        var result = await _controller!.Delete(@"C:\Parent\ToDelete");
+        var result = await _controller.Delete(@"C:\Parent\ToDelete", permanent: true);
 
-        // Assert
         var okResult = result.Result as OkObjectResult;
         Assert.IsNotNull(okResult);
         Assert.AreEqual(200, okResult.StatusCode);
@@ -93,10 +86,37 @@ public class FileExplorerControllerPhase4Tests
     }
 
     [TestMethod]
+    public async Task Delete_SoftDelete_UnauthorizedPath_ReturnsForbiddenAndDoesNotMoveToRecycleBin()
+    {
+        _providerMock.Setup(p => p.IsAuthorizedPathAsync(@"D:\Secret\file.txt", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+
+        var result = await _controller.Delete(@"D:\Secret\file.txt", permanent: false);
+
+        var statusResult = result.Result as ObjectResult;
+        Assert.IsNotNull(statusResult);
+        Assert.AreEqual(403, statusResult.StatusCode);
+        _recycleBinMock.Verify(r => r.MoveToRecycleBin(It.IsAny<string>()), Times.Never);
+    }
+
+    [TestMethod]
+    public async Task Delete_SoftDelete_AuthorizedPath_MovesToRecycleBin()
+    {
+        _providerMock.Setup(p => p.IsAuthorizedPathAsync(@"C:\Parent\file.txt", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        var result = await _controller.Delete(@"C:\Parent\file.txt", permanent: false);
+
+        var okResult = result.Result as OkObjectResult;
+        Assert.IsNotNull(okResult);
+        _recycleBinMock.Verify(r => r.MoveToRecycleBin(@"C:\Parent\file.txt"), Times.Once);
+    }
+
+    [TestMethod]
     public async Task Rename_EmptyPath_ReturnsBadRequest()
     {
-        var result = await _controller!.Rename("", "NewName");
-        
+        var result = await _controller.Rename("", "NewName");
+
         var badRequest = result.Result as BadRequestObjectResult;
         Assert.IsNotNull(badRequest);
     }
@@ -104,8 +124,8 @@ public class FileExplorerControllerPhase4Tests
     [TestMethod]
     public async Task Delete_EmptyPath_ReturnsBadRequest()
     {
-        var result = await _controller!.Delete("");
-        
+        var result = await _controller.Delete("");
+
         var badRequest = result.Result as BadRequestObjectResult;
         Assert.IsNotNull(badRequest);
     }
@@ -113,10 +133,10 @@ public class FileExplorerControllerPhase4Tests
     [TestMethod]
     public async Task Rename_ProviderFails_ReturnsBadRequestWithError()
     {
-        _providerMock!.Setup(p => p.RenameAsync(@"C:\Parent\Original", "Renamed", It.IsAny<CancellationToken>()))
+        _providerMock.Setup(p => p.RenameAsync(@"C:\Parent\Original", "Renamed", It.IsAny<CancellationToken>()))
             .ReturnsAsync(Result<FileSystemItem>.Failure("Access denied."));
 
-        var result = await _controller!.Rename(@"C:\Parent\Original", "Renamed");
+        var result = await _controller.Rename(@"C:\Parent\Original", "Renamed");
 
         var badResult = result.Result as BadRequestObjectResult;
         Assert.IsNotNull(badResult);
@@ -129,10 +149,10 @@ public class FileExplorerControllerPhase4Tests
     [TestMethod]
     public async Task Delete_ProviderFails_ReturnsBadRequestWithError()
     {
-        _providerMock!.Setup(p => p.DeleteAsync(@"C:\Parent\ToDelete", It.IsAny<CancellationToken>()))
+        _providerMock.Setup(p => p.DeleteAsync(@"C:\Parent\ToDelete", It.IsAny<CancellationToken>()))
             .ReturnsAsync(Result.Failure("Access denied."));
 
-        var result = await _controller!.Delete(@"C:\Parent\ToDelete");
+        var result = await _controller.Delete(@"C:\Parent\ToDelete", permanent: true);
 
         var badResult = result.Result as BadRequestObjectResult;
         Assert.IsNotNull(badResult);

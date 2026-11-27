@@ -17,6 +17,7 @@ public class HomePhase3Tests : BunitContext
 {
     private IRenderedComponent<Home> SetupAndRender(Func<HttpRequestMessage, HttpResponseMessage>? mockHttpHandler = null)
     {
+        JSInterop.Mode = JSRuntimeMode.Loose;
         var mockHttp = new CustomMockHttpMessageHandler(mockHttpHandler);
         var httpClient = new HttpClient(mockHttp)
         {
@@ -25,8 +26,6 @@ public class HomePhase3Tests : BunitContext
 
         Services.AddSingleton(httpClient);
         Services.AddSingleton(new Mock<ILogger<Home>>().Object);
-        
-        Services.AddSingleton(new ClipboardStateContainer());
         Services.AddSingleton(new ClipboardStateContainer());
         Services.AddScoped<DialogService>();
         Services.AddScoped<NotificationService>();
@@ -113,7 +112,7 @@ public class HomePhase3Tests : BunitContext
         cut.WaitForState(() => cut.Markup.Contains("Visible.txt"), TimeSpan.FromSeconds(2));
 
         // Act - Toggle Show Hidden checkbox
-        var cbHidden = cut.FindComponent<RadzenCheckBox<bool>>();
+        var cbHidden = cut.FindComponents<RadzenCheckBox<bool>>().First(c => c.Instance.Name == "cbHidden");
         cut.InvokeAsync(() => cbHidden.Instance.Change.InvokeAsync(true));
 
         // Assert
@@ -159,6 +158,7 @@ public class HomePhase3Tests : BunitContext
         Assert.IsGreaterThanOrEqualTo(2, items.Count, "Expected at least 2 items rendered.");
         
         items[0].Click(new Microsoft.AspNetCore.Components.Web.MouseEventArgs { CtrlKey = false });
+        items = cut.FindAll(".custom-view-item");
         items[1].Click(new Microsoft.AspNetCore.Components.Web.MouseEventArgs { CtrlKey = true });
 
         // Assert

@@ -8,6 +8,10 @@ public class FileSystemProvider : IFileSystemProvider
 {
     private const int ERROR_SHARING_VIOLATION = 32;
     private const int ERROR_LOCK_VIOLATION = 33;
+    private const int CopyBufferSize = 81_920;
+    private const int MaxLinkResolutionHops = 16;
+
+    private static readonly char[] InvalidFileNameChars = Path.GetInvalidFileNameChars();
 
     private readonly ExplorerOptions _options;
     private readonly ILogger<FileSystemProvider> _logger;
@@ -23,14 +27,36 @@ public class FileSystemProvider : IFileSystemProvider
         return path.EndsWith(Path.DirectorySeparatorChar) ? path : path + Path.DirectorySeparatorChar;
     }
 
+    private static bool IsValidSingleSegmentName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        if (name == "." || name == "..")
+        {
+            return false;
+        }
+
+        if (name.Contains(Path.DirectorySeparatorChar) || name.Contains(Path.AltDirectorySeparatorChar))
+        {
+            return false;
+        }
+
+        return name.IndexOfAny(InvalidFileNameChars) < 0;
+    }
+
     /// <summary>
-    /// Ensures that the specified path is within one of the authorized root directories.
-    /// Provides access control to prevent returning sensitive system files.
+    /// Checks if a given path is authorized by the configured roots.
     /// </summary>
-    /// <param name="path">The file or folder path to validate.</param>
-    /// <exception cref="UnauthorizedAccessException">Thrown when the path is not within any configured authorized root.</exception>
     public Task<bool> IsAuthorizedPathAsync(string path, CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return Task.FromResult(false);
+        }
+
         try
         {
             EnsureAuthorizedPath(path);
@@ -40,12 +66,29 @@ public class FileSystemProvider : IFileSystemProvider
         {
             return Task.FromResult(false);
         }
+        catch (ArgumentException)
+        {
+            return Task.FromResult(false);
+        }
+        catch (PathTooLongException)
+        {
+            return Task.FromResult(false);
+        }
+        catch (NotSupportedException)
+        {
+            return Task.FromResult(false);
+        }
     }
 
     private void EnsureAuthorizedPath(string path)
     {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new UnauthorizedAccessException("Path is required.");
+        }
+
         var fullPath = Path.GetFullPath(path);
-        var canonicalPath = ResolveFinalPath(fullPath);
+        var canonicalPath = ResolveFinalPath(fullPath, failClosed: true);
 
         if (_options.AuthorizedRoots == null || _options.AuthorizedRoots.Length == 0)
         {
@@ -54,14 +97,17 @@ public class FileSystemProvider : IFileSystemProvider
 
         bool authorized = false;
         var pathWithSlash = EnsureTrailingSlash(canonicalPath);
-        
+
         foreach (var root in _options.AuthorizedRoots)
         {
-            var fullRoot = ResolveFinalPath(Path.GetFullPath(root));
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                continue;
+            }
 
-            // Ensure trailing slash for exact prefix matching
+            var fullRoot = ResolveFinalPath(Path.GetFullPath(root), failClosed: false);
             var rootWithSlash = EnsureTrailingSlash(fullRoot);
-            
+
             if (pathWithSlash.StartsWith(rootWithSlash, StringComparison.OrdinalIgnoreCase))
             {
                 authorized = true;
@@ -77,86 +123,168 @@ public class FileSystemProvider : IFileSystemProvider
     }
 
     /// <summary>
-    /// Resolves reparse points (junctions, symlinks) in the supplied path to their real filesystem
-    /// target, walking up the directory tree from the deepest existing ancestor. This prevents a
-    /// junction inside an authorized root from silently redirecting operations outside that root.
+    /// Resolves reparse points (junctions, symlinks) across every existing segment of the path
+    /// from root to leaf. Unlike calling ResolveLinkTarget only on the leaf, walking each segment
+    /// prevents an intermediate junction/symlink inside an authorized root from escaping outside.
     /// </summary>
-    private static string ResolveFinalPath(string fullPath)
+    private static string ResolveFinalPath(string fullPath, bool failClosed)
     {
         try
         {
-            // Walk up until we find an existing ancestor so we can resolve links on it.
-            var candidate = fullPath;
-            var tail = string.Empty;
+            var currentFull = Path.GetFullPath(fullPath);
 
-            while (!string.IsNullOrEmpty(candidate) && !Directory.Exists(candidate) && !File.Exists(candidate))
+            for (int hop = 0; hop < MaxLinkResolutionHops; hop++)
             {
-                var parent = Path.GetDirectoryName(candidate);
-                if (string.IsNullOrEmpty(parent) || parent == candidate)
+                var root = Path.GetPathRoot(currentFull);
+                if (string.IsNullOrEmpty(root))
                 {
-                    return fullPath;
+                    return currentFull;
                 }
-                tail = tail.Length == 0
-                    ? Path.GetFileName(candidate)
-                    : Path.Combine(Path.GetFileName(candidate), tail);
-                candidate = parent;
+
+                var relative = currentFull.Substring(root.Length);
+                var segments = relative.Split(
+                    [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                    StringSplitOptions.RemoveEmptyEntries);
+
+                var current = root;
+                bool redirected = false;
+
+                for (int i = 0; i < segments.Length; i++)
+                {
+                    var next = Path.Combine(current, segments[i]);
+
+                    if (TryResolveSegmentLink(next, out var targetPath))
+                    {
+                        var remaining = segments.Skip(i + 1).ToArray();
+                        currentFull = remaining.Length == 0
+                            ? Path.GetFullPath(targetPath)
+                            : Path.GetFullPath(Path.Combine(new[] { targetPath }.Concat(remaining).ToArray()));
+                        redirected = true;
+                        break;
+                    }
+
+                    if (!Directory.Exists(next) && !File.Exists(next))
+                    {
+                        var remaining = segments.Skip(i).ToArray();
+                        current = Path.GetFullPath(Path.Combine(new[] { current }.Concat(remaining).ToArray()));
+                        break;
+                    }
+
+                    current = next;
+                }
+
+                if (!redirected)
+                {
+                    return Path.GetFullPath(current);
+                }
             }
 
-            FileSystemInfo info = Directory.Exists(candidate)
-                ? new DirectoryInfo(candidate)
-                : new FileInfo(candidate);
+            if (failClosed)
+            {
+                throw new UnauthorizedAccessException("Path link resolution exceeded maximum hop limit.");
+            }
 
-            // Follow link targets recursively; LinkTarget is null for non-reparse items.
-            var resolved = info.ResolveLinkTarget(returnFinalTarget: true);
-            var resolvedPath = resolved?.FullName ?? info.FullName;
-
-            return string.IsNullOrEmpty(tail)
-                ? Path.GetFullPath(resolvedPath)
-                : Path.GetFullPath(Path.Combine(resolvedPath, tail));
+            return currentFull;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (failClosed)
+        {
+            throw new UnauthorizedAccessException($"Unable to securely resolve path '{fullPath}'.", ex);
         }
         catch
         {
-            // On any resolution failure, fall back to the lexical path. The caller will still enforce
-            // the prefix check; worst case we deny a borderline path.
             return fullPath;
         }
     }
 
-    /// <summary>
-    /// Retrieves a collection of authorized root directories configured for the application.
-    /// Offloads synchronous filesystem operations to a background thread.
-    /// </summary>
-    /// <param name="cancellationToken">A cancellation token that can be used to cancel the work.</param>
-    /// <returns>An enumerable collection of <see cref="DriveItem"/> representing the accessible roots.</returns>
+    private static bool TryResolveSegmentLink(string segmentPath, out string resolvedTarget)
+    {
+        resolvedTarget = string.Empty;
+
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(segmentPath);
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            // Non-existent drive or unready media for non-existent path.
+            if (!Directory.Exists(segmentPath) && !File.Exists(segmentPath))
+            {
+                return false;
+            }
+            throw;
+        }
+
+        if ((attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return false;
+        }
+
+        FileSystemInfo info = (attributes & FileAttributes.Directory) != 0
+            ? new DirectoryInfo(segmentPath)
+            : new FileInfo(segmentPath);
+
+        // If this reparse point is a symlink or junction, ResolveLinkTarget returns its target.
+        // Non-symlink reparse points (e.g., OneDrive cloud placeholders) have LinkTarget == null.
+        if (info.LinkTarget == null)
+        {
+            return false;
+        }
+
+        var resolved = info.ResolveLinkTarget(returnFinalTarget: true);
+        if (resolved != null)
+        {
+            resolvedTarget = Path.GetFullPath(resolved.FullName);
+            return true;
+        }
+
+        // Dangling symlink: resolve relative LinkTarget lexically against the parent directory.
+        var parentDir = Path.GetDirectoryName(segmentPath) ?? Path.GetPathRoot(segmentPath) ?? string.Empty;
+        resolvedTarget = Path.GetFullPath(Path.Combine(parentDir, info.LinkTarget));
+        return true;
+    }
+
     public Task<IEnumerable<DriveItem>> GetAuthorizedRootsAsync(CancellationToken cancellationToken = default)
     {
         return Task.Run<IEnumerable<DriveItem>>(() =>
         {
-            var rootsLength = _options.AuthorizedRoots?.Length ?? 0;
-            
             if (_options.AuthorizedRoots == null)
             {
                 return Enumerable.Empty<DriveItem>();
             }
 
-            var result = new List<DriveItem>(rootsLength);
+            var result = new List<DriveItem>(_options.AuthorizedRoots.Length);
             var drives = DriveInfo.GetDrives();
-            
+
             foreach (var root in _options.AuthorizedRoots)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     var fullRoot = Path.GetFullPath(root);
-                    
+
                     if (Directory.Exists(fullRoot))
                     {
                         DriveInfo? match = drives
                             .FirstOrDefault(d => fullRoot.StartsWith(d.Name, StringComparison.OrdinalIgnoreCase));
-                            
+
                         if (match != null && match.IsReady)
                         {
-                            var name = fullRoot == match.Name ? match.Name : new DirectoryInfo(fullRoot).Name;
+                            var name = string.Equals(fullRoot, match.Name, StringComparison.OrdinalIgnoreCase)
+                                ? match.Name
+                                : new DirectoryInfo(fullRoot).Name;
                             result.Add(new DriveItem(name, fullRoot, match.AvailableFreeSpace, match.TotalSize));
                         }
                         else
@@ -176,22 +304,17 @@ public class FileSystemProvider : IFileSystemProvider
         }, cancellationToken);
     }
 
-    /// <summary>
-    /// Lists all files and subdirectories within the specified authoritative path.
-    /// Safely skips inaccessible items and ensures the target directory falls under authorized roots.
-    /// </summary>
-    /// <param name="path">The target directory path to enumerate.</param>
-    /// <param name="showHidden">Whether to include hidden items.</param>
-    /// <param name="cancellationToken">A cancellation token that can be used to cancel the work.</param>
-    /// <returns>An enumerable collection of <see cref="FileSystemItem"/> representing files and folders.</returns>
-    /// <exception cref="UnauthorizedAccessException">Thrown when the requested path is not within authorized roots or access is otherwise denied.</exception>
-    /// <exception cref="DirectoryNotFoundException">Thrown if the path does not exist on the filesystem.</exception>
-    public Task<WebFileExplorer.Shared.Models.PagedResult<FileSystemItem>> ListDirectoriesAsync(string path, bool showHidden = false, int? skip = null, int? take = null, CancellationToken cancellationToken = default)
+    public Task<PagedResult<FileSystemItem>> ListDirectoriesAsync(
+        string path,
+        bool showHidden = false,
+        int? skip = null,
+        int? take = null,
+        CancellationToken cancellationToken = default)
     {
         var fullPath = Path.GetFullPath(path);
         EnsureAuthorizedPath(fullPath);
 
-        return Task.Run<WebFileExplorer.Shared.Models.PagedResult<FileSystemItem>>(() =>
+        return Task.Run(() =>
         {
             var directoryInfo = new DirectoryInfo(fullPath);
             if (!directoryInfo.Exists)
@@ -202,45 +325,58 @@ public class FileSystemProvider : IFileSystemProvider
             try
             {
                 var options = new EnumerationOptions { IgnoreInaccessible = true };
-                
-                var dirs = directoryInfo.EnumerateDirectories("*", options)
-                    .Where(dir => showHidden || (dir.Attributes & FileAttributes.Hidden) == 0)
-                    .Select(dir => 
+                var items = new List<FileSystemItem>();
+
+                foreach (var entry in directoryInfo.EnumerateFileSystemInfos("*", options))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var isHidden = (entry.Attributes & FileAttributes.Hidden) != 0;
+                    if (!showHidden && isHidden)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        return new FileSystemItem(
+                        continue;
+                    }
+
+                    if (entry is DirectoryInfo dir)
+                    {
+                        items.Add(new FileSystemItem(
                             dir.Name,
                             dir.FullName,
                             FileSystemItemType.Folder,
                             0,
                             dir.LastWriteTimeUtc,
-                            (dir.Attributes & FileAttributes.Hidden) == FileAttributes.Hidden
-                        );
-                    });
-
-                var files = directoryInfo.EnumerateFiles("*", options)
-                    .Where(file => showHidden || (file.Attributes & FileAttributes.Hidden) == 0)
-                    .Select(file => 
+                            isHidden));
+                    }
+                    else if (entry is FileInfo file)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
                         var isArchive = file.Extension.Equals(".zip", StringComparison.OrdinalIgnoreCase);
-                        return new FileSystemItem(
+                        items.Add(new FileSystemItem(
                             file.Name,
                             file.FullName,
                             isArchive ? FileSystemItemType.Archive : FileSystemItemType.File,
                             file.Length,
                             file.LastWriteTimeUtc,
-                            (file.Attributes & FileAttributes.Hidden) == FileAttributes.Hidden
-                        );
-                    });
+                            isHidden));
+                    }
+                }
 
-                
-var sorted = System.Linq.Enumerable.ToList(System.Linq.Enumerable.OrderBy(dirs.Concat(files), i => i.Type != FileSystemItemType.Folder).ThenBy(i => i.Name));
-int total = sorted.Count;
-var paged = System.Linq.Enumerable.Skip(sorted, skip ?? 0);
-if (take.HasValue) paged = System.Linq.Enumerable.Take(paged, take.Value);
-return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = System.Linq.Enumerable.ToList(paged), TotalCount = total };
+                var sorted = items
+                    .OrderBy(i => i.Type != FileSystemItemType.Folder)
+                    .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
 
+                int total = sorted.Count;
+                IEnumerable<FileSystemItem> paged = sorted.Skip(Math.Max(0, skip ?? 0));
+                if (take.HasValue)
+                {
+                    paged = paged.Take(Math.Max(0, take.Value));
+                }
+
+                return new PagedResult<FileSystemItem>
+                {
+                    Items = paged.ToList(),
+                    TotalCount = total
+                };
             }
             catch (UnauthorizedAccessException ex)
             {
@@ -254,17 +390,30 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
     {
         try
         {
+            if (!IsValidSingleSegmentName(folderName))
+            {
+                return Result<FileSystemItem>.Failure("The provided folder name is invalid.", ResultErrorCodes.InvalidInput);
+            }
+
             var fullParentPath = Path.GetFullPath(parentPath);
             EnsureAuthorizedPath(fullParentPath);
 
             var newFolderPath = Path.Combine(fullParentPath, folderName);
             var fullNewPath = Path.GetFullPath(newFolderPath);
 
-            // Ensure the new folder path is also within an authorized root (prevent directory traversal)
+            // Verify newFolderPath stays a direct child of fullParentPath (blocks path traversal).
+            var expectedParent = Path.GetDirectoryName(fullNewPath);
+            if (!string.Equals(
+                    EnsureTrailingSlash(expectedParent ?? string.Empty),
+                    EnsureTrailingSlash(fullParentPath),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return Result<FileSystemItem>.Failure("The provided folder name is invalid.", ResultErrorCodes.InvalidInput);
+            }
+
             EnsureAuthorizedPath(fullNewPath);
 
-            // Await Task.Run for actual IO
-            var dirInfo = await Task.Run(() => 
+            var dirInfo = await Task.Run(() =>
             {
                 if (Directory.Exists(fullNewPath) || File.Exists(fullNewPath))
                 {
@@ -275,7 +424,7 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
 
             if (dirInfo == null)
             {
-                return Result<FileSystemItem>.Failure($"An item with the name '{folderName}' already exists.");
+                return Result<FileSystemItem>.Failure($"An item with the name '{folderName}' already exists.", ResultErrorCodes.Conflict);
             }
 
             var item = new FileSystemItem(
@@ -291,32 +440,32 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogWarning(ex, "Access denied creating folder {FolderName} in {ParentPath}.", folderName, parentPath);
-            return Result<FileSystemItem>.Failure("Access denied. You do not have permission to create this folder.");
+            return Result<FileSystemItem>.Failure("Access denied. You do not have permission to create this folder.", ResultErrorCodes.Forbidden);
         }
         catch (ArgumentException ex)
         {
             _logger.LogWarning(ex, "Invalid name supplied creating folder {FolderName}.", folderName);
-            return Result<FileSystemItem>.Failure("The provided folder name is invalid.");
+            return Result<FileSystemItem>.Failure("The provided folder name is invalid.", ResultErrorCodes.InvalidInput);
         }
         catch (PathTooLongException ex)
         {
             _logger.LogWarning(ex, "Path too long creating folder {FolderName} in {ParentPath}.", folderName, parentPath);
-            return Result<FileSystemItem>.Failure("The folder name or path is too long.");
+            return Result<FileSystemItem>.Failure("The folder name or path is too long.", ResultErrorCodes.InvalidInput);
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) == ERROR_SHARING_VIOLATION || (ex.HResult & 0xFFFF) == ERROR_LOCK_VIOLATION)
         {
             _logger.LogWarning(ex, "File lock error creating folder {FolderName} in {ParentPath}.", folderName, parentPath);
-            return Result<FileSystemItem>.Failure("The location is currently locked or in use by another process.");
+            return Result<FileSystemItem>.Failure("The location is currently locked or in use by another process.", ResultErrorCodes.Error);
         }
         catch (IOException ex)
         {
             _logger.LogError(ex, "I/O error creating folder {FolderName} in {ParentPath}.", folderName, parentPath);
-            return Result<FileSystemItem>.Failure("An I/O error occurred while creating the folder.");
+            return Result<FileSystemItem>.Failure("An I/O error occurred while creating the folder.", ResultErrorCodes.Error);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to create folder {FolderName} in {ParentPath}.", folderName, parentPath);
-            return Result<FileSystemItem>.Failure("An unexpected error occurred while creating the folder.");
+            return Result<FileSystemItem>.Failure("An unexpected error occurred while creating the folder.", ResultErrorCodes.Error);
         }
     }
 
@@ -324,29 +473,62 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
     {
         try
         {
+            if (!IsValidSingleSegmentName(newName))
+            {
+                return Result<FileSystemItem>.Failure("The provided name or path is invalid.", ResultErrorCodes.InvalidInput);
+            }
+
             var fullPath = Path.GetFullPath(path);
             EnsureAuthorizedPath(fullPath);
-            
-            var parentDir = Path.GetDirectoryName(fullPath);
+
+            var trimmedFullPath = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var parentDir = Path.GetDirectoryName(trimmedFullPath);
             if (parentDir == null)
             {
-                return Result<FileSystemItem>.Failure("Cannot rename root directory.");
+                return Result<FileSystemItem>.Failure("Cannot rename root directory.", ResultErrorCodes.InvalidInput);
             }
 
             var newPath = Path.Combine(parentDir, newName);
             var fullNewPath = Path.GetFullPath(newPath);
+
+            if (!string.Equals(
+                    EnsureTrailingSlash(Path.GetDirectoryName(fullNewPath) ?? string.Empty),
+                    EnsureTrailingSlash(parentDir),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return Result<FileSystemItem>.Failure("The provided name or path is invalid.", ResultErrorCodes.InvalidInput);
+            }
+
             EnsureAuthorizedPath(fullNewPath);
 
-            return await Task.Run<Result<FileSystemItem>>(() =>
+            return await Task.Run(() =>
             {
-                if (Directory.Exists(fullNewPath) || File.Exists(fullNewPath))
+                bool isSameNameCaseSensitive = string.Equals(trimmedFullPath, fullNewPath, StringComparison.Ordinal);
+                bool isCaseOnlyRename = string.Equals(trimmedFullPath, fullNewPath, StringComparison.OrdinalIgnoreCase) && !isSameNameCaseSensitive;
+
+                if (isSameNameCaseSensitive)
                 {
-                    return Result<FileSystemItem>.Failure($"An item with the name '{newName}' already exists.");
+                    return Result<FileSystemItem>.Failure($"An item with the name '{newName}' already exists.", ResultErrorCodes.Conflict);
                 }
 
-                if (Directory.Exists(fullPath))
+                if (!isCaseOnlyRename && (Directory.Exists(fullNewPath) || File.Exists(fullNewPath)))
                 {
-                    Directory.Move(fullPath, fullNewPath);
+                    return Result<FileSystemItem>.Failure($"An item with the name '{newName}' already exists.", ResultErrorCodes.Conflict);
+                }
+
+                if (Directory.Exists(trimmedFullPath))
+                {
+                    if (isCaseOnlyRename)
+                    {
+                        var tempPath = Path.Combine(parentDir, $".__wfe_rename_{Guid.NewGuid():N}");
+                        Directory.Move(trimmedFullPath, tempPath);
+                        Directory.Move(tempPath, fullNewPath);
+                    }
+                    else
+                    {
+                        Directory.Move(trimmedFullPath, fullNewPath);
+                    }
+
                     var dirInfo = new DirectoryInfo(fullNewPath);
                     var item = new FileSystemItem(
                         dirInfo.Name,
@@ -358,9 +540,19 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
                     );
                     return Result<FileSystemItem>.Success(item);
                 }
-                else if (File.Exists(fullPath))
+                else if (File.Exists(trimmedFullPath))
                 {
-                    File.Move(fullPath, fullNewPath);
+                    if (isCaseOnlyRename)
+                    {
+                        var tempPath = Path.Combine(parentDir, $".__wfe_rename_{Guid.NewGuid():N}");
+                        File.Move(trimmedFullPath, tempPath);
+                        File.Move(tempPath, fullNewPath);
+                    }
+                    else
+                    {
+                        File.Move(trimmedFullPath, fullNewPath);
+                    }
+
                     var fileInfo = new FileInfo(fullNewPath);
                     var isArchive = fileInfo.Extension.Equals(".zip", StringComparison.OrdinalIgnoreCase);
                     var item = new FileSystemItem(
@@ -373,39 +565,39 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
                     );
                     return Result<FileSystemItem>.Success(item);
                 }
-                
-                return Result<FileSystemItem>.Failure("Source item does not exist.");
+
+                return Result<FileSystemItem>.Failure("Source item does not exist.", ResultErrorCodes.NotFound);
             }, cancellationToken);
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogWarning(ex, "Access denied renaming {Path} to {NewName}.", path, newName);
-            return Result<FileSystemItem>.Failure("Access denied. You do not have permission to rename this item.");
+            return Result<FileSystemItem>.Failure("Access denied. You do not have permission to rename this item.", ResultErrorCodes.Forbidden);
         }
         catch (ArgumentException ex)
         {
             _logger.LogWarning(ex, "Invalid name renaming {Path} to {NewName}.", path, newName);
-            return Result<FileSystemItem>.Failure("The provided name or path is invalid.");
+            return Result<FileSystemItem>.Failure("The provided name or path is invalid.", ResultErrorCodes.InvalidInput);
         }
         catch (PathTooLongException ex)
         {
             _logger.LogWarning(ex, "Path too long renaming {Path} to {NewName}.", path, newName);
-            return Result<FileSystemItem>.Failure("The name or path is too long.");
+            return Result<FileSystemItem>.Failure("The name or path is too long.", ResultErrorCodes.InvalidInput);
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) == ERROR_SHARING_VIOLATION || (ex.HResult & 0xFFFF) == ERROR_LOCK_VIOLATION)
         {
             _logger.LogWarning(ex, "File lock error renaming {Path} to {NewName}.", path, newName);
-            return Result<FileSystemItem>.Failure("The item is currently locked or in use by another process.");
+            return Result<FileSystemItem>.Failure("The item is currently locked or in use by another process.", ResultErrorCodes.Error);
         }
         catch (IOException ex)
         {
             _logger.LogError(ex, "I/O error renaming {Path} to {NewName}.", path, newName);
-            return Result<FileSystemItem>.Failure("An I/O error occurred while renaming the item.");
+            return Result<FileSystemItem>.Failure("An I/O error occurred while renaming the item.", ResultErrorCodes.Error);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to rename {Path} to {NewName}.", path, newName);
-            return Result<FileSystemItem>.Failure("An unexpected error occurred while renaming the item.");
+            return Result<FileSystemItem>.Failure("An unexpected error occurred while renaming the item.", ResultErrorCodes.Error);
         }
     }
 
@@ -416,7 +608,7 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
             var fullPath = Path.GetFullPath(path);
             EnsureAuthorizedPath(fullPath);
 
-            return await Task.Run<Result>(() =>
+            return await Task.Run(() =>
             {
                 if (Directory.Exists(fullPath))
                 {
@@ -429,93 +621,166 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
                     return Result.Success();
                 }
 
-                return Result.Failure("Item does not exist.");
+                return Result.Failure("Item does not exist.", ResultErrorCodes.NotFound);
             }, cancellationToken);
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogWarning(ex, "Access denied deleting {Path}.", path);
-            return Result.Failure("Access denied. You do not have permission to delete this item.");
+            return Result.Failure("Access denied. You do not have permission to delete this item.", ResultErrorCodes.Forbidden);
         }
         catch (ArgumentException ex)
         {
             _logger.LogWarning(ex, "Invalid path deleting {Path}.", path);
-            return Result.Failure("The provided path is invalid.");
+            return Result.Failure("The provided path is invalid.", ResultErrorCodes.InvalidInput);
         }
         catch (PathTooLongException ex)
         {
             _logger.LogWarning(ex, "Path too long deleting {Path}.", path);
-            return Result.Failure("The path is too long.");
+            return Result.Failure("The path is too long.", ResultErrorCodes.InvalidInput);
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) == ERROR_SHARING_VIOLATION || (ex.HResult & 0xFFFF) == ERROR_LOCK_VIOLATION)
         {
             _logger.LogWarning(ex, "File lock error deleting {Path}.", path);
-            return Result.Failure("The item is currently locked or in use by another process.");
+            return Result.Failure("The item is currently locked or in use by another process.", ResultErrorCodes.Error);
         }
         catch (IOException ex)
         {
             _logger.LogError(ex, "I/O error deleting {Path}.", path);
-            return Result.Failure("An I/O error occurred while deleting the item.");
+            return Result.Failure("An I/O error occurred while deleting the item.", ResultErrorCodes.Error);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to delete {Path}.", path);
-            return Result.Failure("An unexpected error occurred while deleting the item.");
+            return Result.Failure("An unexpected error occurred while deleting the item.", ResultErrorCodes.Error);
         }
     }
 
-    public async Task<Result> CopyAsync(IEnumerable<string> items, string destinationPath, ConflictResolution resolution = ConflictResolution.None, System.Threading.CancellationToken cancellationToken = default)
+    private Result ValidateTransferSources(
+        IReadOnlyList<string> sources,
+        string fullDestPath,
+        ConflictResolution resolution,
+        bool isMove,
+        CancellationToken cancellationToken)
+    {
+        if (sources.Count == 0)
+        {
+            return Result.Failure("At least one source item is required.", ResultErrorCodes.InvalidInput);
+        }
+
+        if (!Directory.Exists(fullDestPath))
+        {
+            return Result.Failure("Destination directory does not exist.", ResultErrorCodes.NotFound);
+        }
+
+        var canonicalDestDir = ResolveFinalPath(fullDestPath, failClosed: true);
+        var verb = isMove ? "move" : "copy";
+
+        foreach (var path in sources)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return Result.Failure("Source item path cannot be empty.", ResultErrorCodes.InvalidInput);
+            }
+
+            var fullSrcPath = Path.GetFullPath(path);
+            EnsureAuthorizedPath(fullSrcPath);
+
+            bool srcIsFile = File.Exists(fullSrcPath);
+            bool srcIsDir = Directory.Exists(fullSrcPath);
+
+            if (!srcIsFile && !srcIsDir)
+            {
+                return Result.Failure($"Source item does not exist: {Path.GetFileName(fullSrcPath)}", ResultErrorCodes.NotFound);
+            }
+
+            var canonicalSrc = ResolveFinalPath(fullSrcPath, failClosed: true);
+
+            if (srcIsDir)
+            {
+                var srcWithSlash = EnsureTrailingSlash(canonicalSrc);
+                var destWithSlash = EnsureTrailingSlash(canonicalDestDir);
+                if (destWithSlash.StartsWith(srcWithSlash, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Result.Failure($"Cannot {verb} a folder into itself or its descendant.", ResultErrorCodes.InvalidInput);
+                }
+            }
+
+            var itemName = Path.GetFileName(fullSrcPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (string.IsNullOrEmpty(itemName))
+            {
+                return Result.Failure($"Cannot {verb} a root drive directly.", ResultErrorCodes.InvalidInput);
+            }
+
+            var destItemPath = Path.Combine(fullDestPath, itemName);
+            EnsureAuthorizedPath(destItemPath);
+
+            var canonicalDestItem = ResolveFinalPath(destItemPath, failClosed: true);
+            if (string.Equals(canonicalSrc, canonicalDestItem, StringComparison.OrdinalIgnoreCase))
+            {
+                return Result.Failure($"Cannot {verb} an item onto itself.", ResultErrorCodes.InvalidInput);
+            }
+
+            bool destIsFile = File.Exists(destItemPath);
+            bool destIsDir = Directory.Exists(destItemPath);
+
+            if (destIsFile || destIsDir)
+            {
+                if (resolution == ConflictResolution.None)
+                {
+                    return Result.Failure("Destination item already exists.", ResultErrorCodes.Conflict);
+                }
+
+                if (resolution != ConflictResolution.Skip)
+                {
+                    if (srcIsFile && destIsDir)
+                    {
+                        return Result.Failure($"Cannot overwrite directory '{itemName}' with a file.", ResultErrorCodes.Conflict);
+                    }
+
+                    if (srcIsDir && destIsFile)
+                    {
+                        return Result.Failure($"Cannot overwrite file '{itemName}' with a directory.", ResultErrorCodes.Conflict);
+                    }
+                }
+            }
+        }
+
+        return Result.Success();
+    }
+
+    public async Task<Result> CopyAsync(
+        IEnumerable<string> items,
+        string destinationPath,
+        ConflictResolution resolution = ConflictResolution.None,
+        CancellationToken cancellationToken = default)
     {
         try
         {
             var fullDestPath = Path.GetFullPath(destinationPath);
             EnsureAuthorizedPath(fullDestPath);
-            var sources = items.ToList();
+            var sources = items?.ToList() ?? [];
 
-            var validationResult = await Task.Run<Result>(() =>
+            var validationResult = await Task.Run(
+                () => ValidateTransferSources(sources, fullDestPath, resolution, isMove: false, cancellationToken),
+                cancellationToken);
+
+            if (!validationResult.IsSuccess)
             {
-                if (!Directory.Exists(fullDestPath)) return Result.Failure("Destination directory does not exist.");
+                return validationResult;
+            }
 
-                foreach (var path in sources)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var fullSrcPath = Path.GetFullPath(path);
-                    EnsureAuthorizedPath(fullSrcPath);
-
-                    if (Directory.Exists(fullSrcPath))
-                    {
-                        var pathWithSlash = EnsureTrailingSlash(fullSrcPath);
-                        var destWithSlash = EnsureTrailingSlash(fullDestPath);
-                        if (destWithSlash.StartsWith(pathWithSlash, StringComparison.OrdinalIgnoreCase))
-                        {
-                            return Result.Failure($"Cannot copy a folder into itself or its descendant: {fullSrcPath}");
-                        }
-                    }
-
-                    var itemName = Path.GetFileName(fullSrcPath.TrimEnd(Path.DirectorySeparatorChar));
-                    var destItemPath = Path.Combine(fullDestPath, itemName);
-
-                    bool exists = File.Exists(destItemPath) || Directory.Exists(destItemPath);
-                    if (exists)
-                    {
-                        if (resolution == ConflictResolution.None)
-                        {
-                            return Result.Failure("Destination item already exists.");
-                        }
-                    }
-                }
-                return Result.Success();
-            }, cancellationToken);
-
-            if (!validationResult.IsSuccess) return validationResult;
+            var batchResult = Result.Success();
 
             foreach (var path in sources)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var fullSrcPath = Path.GetFullPath(path);
-                var itemName = Path.GetFileName(fullSrcPath.TrimEnd(Path.DirectorySeparatorChar));
+                var itemName = Path.GetFileName(fullSrcPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
                 var destItemPath = Path.Combine(fullDestPath, itemName);
-                
+
                 bool exists = File.Exists(destItemPath) || Directory.Exists(destItemPath);
                 if (exists && resolution == ConflictResolution.Skip)
                 {
@@ -530,116 +795,106 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
                 {
                     if (exists && resolution == ConflictResolution.Overwrite)
                     {
-                        Directory.Delete(destItemPath, true);
+                        await Task.Run(() => Directory.Delete(destItemPath, recursive: true), cancellationToken);
                     }
                     await CopyDirectoryRecurseAsync(new DirectoryInfo(fullSrcPath), new DirectoryInfo(destItemPath), resolution, cancellationToken);
                 }
+
+                batchResult.SuccessfulCount++;
             }
-            return Result.Success();
+
+            return batchResult;
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogWarning(ex, "Access denied copying to {Dest}.", destinationPath);
-            return Result.Failure("Access denied.");
+            return Result.Failure("Access denied.", ResultErrorCodes.Forbidden);
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) == ERROR_SHARING_VIOLATION || (ex.HResult & 0xFFFF) == ERROR_LOCK_VIOLATION)
         {
             _logger.LogWarning(ex, "File lock error copying to {Dest}.", destinationPath);
-            return Result.Failure("File lock error occurred.");
+            return Result.Failure("File lock error occurred.", ResultErrorCodes.Error);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to copy items to {Dest}.", destinationPath);
-            return Result.Failure($"Failed to copy items. {ex.Message}");
+            return Result.Failure("Failed to copy items due to an unexpected error.", ResultErrorCodes.Error);
         }
     }
 
-    private async Task CopyFileAsync(string sourceFile, string destFile, ConflictResolution resolution, System.Threading.CancellationToken cancellationToken)
+    private static async Task CopyFileAsync(string sourceFile, string destFile, ConflictResolution resolution, CancellationToken cancellationToken)
     {
-        if (File.Exists(destFile) && resolution == ConflictResolution.Skip) return;
-        
-        var fileMode = (File.Exists(destFile) && (resolution == ConflictResolution.Overwrite || resolution == ConflictResolution.Merge)) ? FileMode.Create : FileMode.CreateNew;
-        using var sourceStream = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        using var destStream = new FileStream(destFile, fileMode, FileAccess.Write, FileShare.None, 4096, FileOptions.Asynchronous);
-        await sourceStream.CopyToAsync(destStream, cancellationToken);
+        if (File.Exists(destFile) && resolution == ConflictResolution.Skip)
+        {
+            return;
+        }
+
+        var fileMode = File.Exists(destFile) && (resolution == ConflictResolution.Overwrite || resolution == ConflictResolution.Merge)
+            ? FileMode.Create
+            : FileMode.CreateNew;
+
+        await using var sourceStream = new FileStream(sourceFile, FileMode.Open, FileAccess.Read, FileShare.Read, CopyBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var destStream = new FileStream(destFile, fileMode, FileAccess.Write, FileShare.None, CopyBufferSize, FileOptions.Asynchronous);
+        await sourceStream.CopyToAsync(destStream, CopyBufferSize, cancellationToken);
     }
 
-    private async Task CopyDirectoryRecurseAsync(DirectoryInfo source, DirectoryInfo target, ConflictResolution resolution, System.Threading.CancellationToken cancellationToken)
+    private static async Task CopyDirectoryRecurseAsync(DirectoryInfo source, DirectoryInfo target, ConflictResolution resolution, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(target.FullName);
 
-        foreach (var file in source.GetFiles())
+        foreach (var file in source.EnumerateFiles())
         {
             cancellationToken.ThrowIfCancellationRequested();
             await CopyFileAsync(file.FullName, Path.Combine(target.FullName, file.Name), resolution, cancellationToken);
         }
 
-        foreach (var subDir in source.GetDirectories())
+        foreach (var subDir in source.EnumerateDirectories())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var targetSubDir = new DirectoryInfo(Path.Combine(target.FullName, subDir.Name));
-            if (targetSubDir.Exists && resolution == ConflictResolution.Skip) continue;
-            
+            if (targetSubDir.Exists && resolution == ConflictResolution.Skip)
+            {
+                continue;
+            }
+
             if (targetSubDir.Exists && resolution == ConflictResolution.Overwrite)
             {
-                targetSubDir.Delete(true);
+                await Task.Run(() => targetSubDir.Delete(recursive: true), cancellationToken);
             }
-            
+
             await CopyDirectoryRecurseAsync(subDir, targetSubDir, resolution, cancellationToken);
         }
     }
 
-    public async Task<Result> MoveAsync(IEnumerable<string> items, string destinationPath, ConflictResolution resolution = ConflictResolution.None, System.Threading.CancellationToken cancellationToken = default)
+    public async Task<Result> MoveAsync(
+        IEnumerable<string> items,
+        string destinationPath,
+        ConflictResolution resolution = ConflictResolution.None,
+        CancellationToken cancellationToken = default)
     {
         try
         {
             var fullDestPath = Path.GetFullPath(destinationPath);
             EnsureAuthorizedPath(fullDestPath);
-            var sources = items.ToList();
+            var sources = items?.ToList() ?? [];
 
-            var validationResult = await Task.Run<Result>(() =>
+            var validationResult = await Task.Run(
+                () => ValidateTransferSources(sources, fullDestPath, resolution, isMove: true, cancellationToken),
+                cancellationToken);
+
+            if (!validationResult.IsSuccess)
             {
-                if (!Directory.Exists(fullDestPath)) return Result.Failure("Destination directory does not exist.");
+                return validationResult;
+            }
 
-                foreach (var path in sources)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var fullSrcPath = Path.GetFullPath(path);
-                    EnsureAuthorizedPath(fullSrcPath);
-
-                    if (Directory.Exists(fullSrcPath))
-                    {
-                        var pathWithSlash = EnsureTrailingSlash(fullSrcPath);
-                        var destWithSlash = EnsureTrailingSlash(fullDestPath);
-                        if (destWithSlash.StartsWith(pathWithSlash, StringComparison.OrdinalIgnoreCase))
-                        {
-                            return Result.Failure($"Cannot copy a folder into itself or its descendant: {fullSrcPath}");
-                        }
-                    }
-
-                    var itemName = Path.GetFileName(fullSrcPath.TrimEnd(Path.DirectorySeparatorChar));
-                    var destItemPath = Path.Combine(fullDestPath, itemName);
-
-                    bool exists = File.Exists(destItemPath) || Directory.Exists(destItemPath);
-                    if (exists)
-                    {
-                        if (resolution == ConflictResolution.None)
-                        {
-                            return Result.Failure("Destination item already exists.");
-                        }
-                    }
-                }
-                return Result.Success();
-            }, cancellationToken);
-
-            if (!validationResult.IsSuccess) return validationResult;
+            var batchResult = Result.Success();
 
             foreach (var path in sources)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var fullSrcPath = Path.GetFullPath(path);
-                var itemName = Path.GetFileName(fullSrcPath.TrimEnd(Path.DirectorySeparatorChar));
+                var itemName = Path.GetFileName(fullSrcPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
                 var destItemPath = Path.Combine(fullDestPath, itemName);
 
                 bool exists = File.Exists(destItemPath) || Directory.Exists(destItemPath);
@@ -650,65 +905,71 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
 
                 if (File.Exists(fullSrcPath))
                 {
-                    if (exists && (resolution == ConflictResolution.Overwrite || resolution == ConflictResolution.Merge))
+                    await Task.Run(() =>
                     {
-                        File.Delete(destItemPath);
-                    }
-                    File.Move(fullSrcPath, destItemPath);
+                        bool overwrite = exists && (resolution == ConflictResolution.Overwrite || resolution == ConflictResolution.Merge);
+                        File.Move(fullSrcPath, destItemPath, overwrite);
+                    }, cancellationToken);
                 }
                 else if (Directory.Exists(fullSrcPath))
                 {
                     bool sameDrive = Path.GetPathRoot(fullSrcPath)?.Equals(Path.GetPathRoot(destItemPath), StringComparison.OrdinalIgnoreCase) == true;
-                    
+
                     if (exists && resolution == ConflictResolution.Overwrite)
                     {
-                        Directory.Delete(destItemPath, true);
-                        if (sameDrive) {
-                            Directory.Move(fullSrcPath, destItemPath);
-                        } else {
+                        await Task.Run(() => Directory.Delete(destItemPath, recursive: true), cancellationToken);
+                        if (sameDrive)
+                        {
+                            await Task.Run(() => Directory.Move(fullSrcPath, destItemPath), cancellationToken);
+                        }
+                        else
+                        {
                             await CopyDirectoryRecurseAsync(new DirectoryInfo(fullSrcPath), new DirectoryInfo(destItemPath), resolution, cancellationToken);
-                            Directory.Delete(fullSrcPath, true);
+                            await Task.Run(() => Directory.Delete(fullSrcPath, recursive: true), cancellationToken);
                         }
                     }
                     else if (exists && resolution == ConflictResolution.Merge)
                     {
                         await CopyDirectoryRecurseAsync(new DirectoryInfo(fullSrcPath), new DirectoryInfo(destItemPath), resolution, cancellationToken);
-                        Directory.Delete(fullSrcPath, true);
+                        await Task.Run(() => Directory.Delete(fullSrcPath, recursive: true), cancellationToken);
                     }
                     else
                     {
                         if (sameDrive)
                         {
-                            Directory.Move(fullSrcPath, destItemPath);
+                            await Task.Run(() => Directory.Move(fullSrcPath, destItemPath), cancellationToken);
                         }
                         else
                         {
                             await CopyDirectoryRecurseAsync(new DirectoryInfo(fullSrcPath), new DirectoryInfo(destItemPath), resolution, cancellationToken);
-                            Directory.Delete(fullSrcPath, true);
+                            await Task.Run(() => Directory.Delete(fullSrcPath, recursive: true), cancellationToken);
                         }
                     }
                 }
+
+                batchResult.SuccessfulCount++;
             }
-            return Result.Success();
+
+            return batchResult;
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogWarning(ex, "Access denied moving to {Dest}.", destinationPath);
-            return Result.Failure("Access denied.");
+            return Result.Failure("Access denied.", ResultErrorCodes.Forbidden);
         }
         catch (IOException ex) when ((ex.HResult & 0xFFFF) == ERROR_SHARING_VIOLATION || (ex.HResult & 0xFFFF) == ERROR_LOCK_VIOLATION)
         {
             _logger.LogWarning(ex, "File lock error moving to {Dest}.", destinationPath);
-            return Result.Failure("File lock error occurred.");
+            return Result.Failure("File lock error occurred.", ResultErrorCodes.Error);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to move items to {Dest}.", destinationPath);
-            return Result.Failure($"Failed to move items. {ex.Message}");
+            return Result.Failure("Failed to move items due to an unexpected error.", ResultErrorCodes.Error);
         }
     }
 
-    public Task<Result<Stream>> GetFileStreamAsync(string path, System.Threading.CancellationToken cancellationToken = default)
+    public Task<Result<Stream>> GetFileStreamAsync(string path, CancellationToken cancellationToken = default)
     {
         try
         {
@@ -718,31 +979,38 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
             var fileInfo = new FileInfo(fullPath);
             if (!fileInfo.Exists)
             {
-                return Task.FromResult(Result<Stream>.Failure("File not found."));
+                return Task.FromResult(Result<Stream>.Failure("File not found.", ResultErrorCodes.NotFound));
             }
 
-            // Open stream with FileShare.ReadWrite to allow reading even if another process is writing
-            Stream fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous);
+            // Open stream with FileShare.ReadWrite to allow reading even if another process is writing.
+            Stream fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, CopyBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
             return Task.FromResult(Result<Stream>.Success(fs));
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogWarning(ex, "Access denied reading file {Path}.", path);
-            return Task.FromResult(Result<Stream>.Failure("Access denied to the requested file."));
+            return Task.FromResult(Result<Stream>.Failure("Access denied to the requested file.", ResultErrorCodes.Forbidden));
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error reading file {Path}.", path);
-            return Task.FromResult(Result<Stream>.Failure("An error occurred while accessing the file."));
+            return Task.FromResult(Result<Stream>.Failure("An error occurred while accessing the file.", ResultErrorCodes.Error));
         }
     }
 
-    public Task<WebFileExplorer.Shared.Models.PagedResult<FileSystemItem>> SearchAsync(string path, string query, bool showHidden = false, bool recurse = true, int? skip = null, int? take = null, CancellationToken cancellationToken = default)
+    public Task<PagedResult<FileSystemItem>> SearchAsync(
+        string path,
+        string query,
+        bool showHidden = false,
+        bool recurse = true,
+        int? skip = null,
+        int? take = null,
+        CancellationToken cancellationToken = default)
     {
         var fullPath = Path.GetFullPath(path);
         EnsureAuthorizedPath(fullPath);
 
-        return Task.Run<WebFileExplorer.Shared.Models.PagedResult<FileSystemItem>>(() =>
+        return Task.Run(() =>
         {
             var directoryInfo = new DirectoryInfo(fullPath);
             if (!directoryInfo.Exists)
@@ -752,61 +1020,73 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
 
             try
             {
-                var options = new EnumerationOptions 
-                { 
+                var options = new EnumerationOptions
+                {
                     IgnoreInaccessible = true,
                     RecurseSubdirectories = recurse,
                     MatchType = MatchType.Simple,
                     MatchCasing = MatchCasing.CaseInsensitive
                 };
-                
-                // Enumerate with a literal "*" and filter in-memory so glob metacharacters
-                // ('*' and '?') in the user-supplied query cannot change search semantics
-                // or trigger ArgumentException from the enumerator.
-                const string searchPattern = "*";
 
-                var dirs = directoryInfo.EnumerateDirectories(searchPattern, options)
-                    .Where(dir =>
-                        (showHidden || (dir.Attributes & FileAttributes.Hidden) == 0)
-                        && dir.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
-                    .Select(dir => 
+                var matchedItems = new List<FileSystemItem>();
+
+                // Single-pass traversal using literal "*" with per-entry cancellation checks
+                // before filtering, so long searches cancel promptly even with zero matches.
+                foreach (var entry in directoryInfo.EnumerateFileSystemInfos("*", options))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var isHidden = (entry.Attributes & FileAttributes.Hidden) != 0;
+                    if (!showHidden && isHidden)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        return new FileSystemItem(
+                        continue;
+                    }
+
+                    if (!entry.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (entry is DirectoryInfo dir)
+                    {
+                        matchedItems.Add(new FileSystemItem(
                             dir.Name,
                             dir.FullName,
                             FileSystemItemType.Folder,
                             0,
                             dir.LastWriteTimeUtc,
-                            (dir.Attributes & FileAttributes.Hidden) == FileAttributes.Hidden
-                        );
-                    });
-
-                var files = directoryInfo.EnumerateFiles(searchPattern, options)
-                    .Where(file =>
-                        (showHidden || (file.Attributes & FileAttributes.Hidden) == 0)
-                        && file.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
-                    .Select(file => 
+                            isHidden));
+                    }
+                    else if (entry is FileInfo file)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
                         var isArchive = file.Extension.Equals(".zip", StringComparison.OrdinalIgnoreCase);
-                        return new FileSystemItem(
+                        matchedItems.Add(new FileSystemItem(
                             file.Name,
                             file.FullName,
                             isArchive ? FileSystemItemType.Archive : FileSystemItemType.File,
                             file.Length,
                             file.LastWriteTimeUtc,
-                            (file.Attributes & FileAttributes.Hidden) == FileAttributes.Hidden
-                        );
-                    });
+                            isHidden));
+                    }
+                }
 
-                
-var sorted = System.Linq.Enumerable.ToList(System.Linq.Enumerable.OrderBy(dirs.Concat(files), i => i.Type != FileSystemItemType.Folder).ThenBy(i => i.Name));
-int total = sorted.Count;
-var paged = System.Linq.Enumerable.Skip(sorted, skip ?? 0);
-if (take.HasValue) paged = System.Linq.Enumerable.Take(paged, take.Value);
-return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = System.Linq.Enumerable.ToList(paged), TotalCount = total };
+                var sorted = matchedItems
+                    .OrderBy(i => i.Type != FileSystemItemType.Folder)
+                    .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
 
+                int total = sorted.Count;
+                IEnumerable<FileSystemItem> paged = sorted.Skip(Math.Max(0, skip ?? 0));
+                if (take.HasValue)
+                {
+                    paged = paged.Take(Math.Max(0, take.Value));
+                }
+
+                return new PagedResult<FileSystemItem>
+                {
+                    Items = paged.ToList(),
+                    TotalCount = total
+                };
             }
             catch (UnauthorizedAccessException ex)
             {
@@ -816,7 +1096,7 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
         }, cancellationToken);
     }
 
-    public Task<FileProperties> GetPropertiesAsync(IEnumerable<string> paths, CancellationToken cancellationToken = default)
+    public Task<FileProperties?> GetPropertiesAsync(IEnumerable<string> paths, CancellationToken cancellationToken = default)
     {
         var pathsList = paths?.ToList();
         if (pathsList == null || pathsList.Count == 0)
@@ -825,19 +1105,23 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
         }
 
         var fullPaths = pathsList.Select(Path.GetFullPath).ToList();
-        foreach (var fp in fullPaths) EnsureAuthorizedPath(fp);
+        foreach (var fp in fullPaths)
+        {
+            EnsureAuthorizedPath(fp);
+        }
 
-        return Task.Run(() =>
+        return Task.Run<FileProperties?>(() =>
         {
             long size = 0;
             int fileCount = 0;
             int folderCount = 0;
-            
+            int existingCount = 0;
+
             bool? isHidden = null;
             bool? isReadOnly = null;
             bool? isSystem = null;
             bool? isArchiveProp = null;
-            
+
             DateTimeOffset? created = null;
             DateTimeOffset? modified = null;
             DateTimeOffset? accessed = null;
@@ -849,66 +1133,54 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
                 cancellationToken.ThrowIfCancellationRequested();
                 if (File.Exists(fp))
                 {
+                    existingCount++;
                     var fileInfo = new FileInfo(fp);
                     size += fileInfo.Length;
                     fileCount++;
 
-                    var attrs = fileInfo.Attributes;
-                    bool h = (attrs & FileAttributes.Hidden) == FileAttributes.Hidden;
-                    bool r = (attrs & FileAttributes.ReadOnly) == FileAttributes.ReadOnly;
-                    bool s = (attrs & FileAttributes.System) == FileAttributes.System;
-                    bool a = (attrs & FileAttributes.Archive) == FileAttributes.Archive;
-
-                    if (first)
-                    {
-                        isHidden = h; isReadOnly = r; isSystem = s; isArchiveProp = a;
-                        created = fileInfo.CreationTimeUtc; modified = fileInfo.LastWriteTimeUtc; accessed = fileInfo.LastAccessTimeUtc;
-                    }
-                    else
-                    {
-                        if (isHidden != h) isHidden = null;
-                        if (isReadOnly != r) isReadOnly = null;
-                        if (isSystem != s) isSystem = null;
-                        if (isArchiveProp != a) isArchiveProp = null;
-                        created = null; modified = null; accessed = null;
-                    }
+                    MergeAttributes(fileInfo.Attributes, fileInfo.CreationTimeUtc, fileInfo.LastWriteTimeUtc, fileInfo.LastAccessTimeUtc,
+                        ref first, ref isHidden, ref isReadOnly, ref isSystem, ref isArchiveProp, ref created, ref modified, ref accessed);
                 }
                 else if (Directory.Exists(fp))
                 {
+                    existingCount++;
                     var dirInfo = new DirectoryInfo(fp);
                     folderCount++;
 
                     try
                     {
                         var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
-                        var files = dirInfo.EnumerateFiles("*", options).ToList();
-                        size += files.Sum(f => f.Length);
-                        fileCount += files.Count;
-                        folderCount += dirInfo.EnumerateDirectories("*", options).Count();
+                        foreach (var entry in dirInfo.EnumerateFileSystemInfos("*", options))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (entry is FileInfo nestedFile)
+                            {
+                                size += nestedFile.Length;
+                                fileCount++;
+                            }
+                            else if (entry is DirectoryInfo)
+                            {
+                                folderCount++;
+                            }
+                        }
                     }
-                    catch { }
-
-                    var attrs = dirInfo.Attributes;
-                    bool h = (attrs & FileAttributes.Hidden) == FileAttributes.Hidden;
-                    bool r = (attrs & FileAttributes.ReadOnly) == FileAttributes.ReadOnly;
-                    bool s = (attrs & FileAttributes.System) == FileAttributes.System;
-                    bool a = (attrs & FileAttributes.Archive) == FileAttributes.Archive;
-
-                    if (first)
+                    catch (OperationCanceledException)
                     {
-                        isHidden = h; isReadOnly = r; isSystem = s; isArchiveProp = a;
-                        created = dirInfo.CreationTimeUtc; modified = dirInfo.LastWriteTimeUtc; accessed = dirInfo.LastAccessTimeUtc;
+                        throw;
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        if (isHidden != h) isHidden = null;
-                        if (isReadOnly != r) isReadOnly = null;
-                        if (isSystem != s) isSystem = null;
-                        if (isArchiveProp != a) isArchiveProp = null;
-                        created = null; modified = null; accessed = null;
+                        _logger.LogWarning(ex, "Partial error calculating directory properties for {Path}.", fp);
                     }
+
+                    MergeAttributes(dirInfo.Attributes, dirInfo.CreationTimeUtc, dirInfo.LastWriteTimeUtc, dirInfo.LastAccessTimeUtc,
+                        ref first, ref isHidden, ref isReadOnly, ref isSystem, ref isArchiveProp, ref created, ref modified, ref accessed);
                 }
-                first = false;
+            }
+
+            if (existingCount == 0)
+            {
+                return null;
             }
 
             string name;
@@ -919,14 +1191,18 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
             {
                 var fp = fullPaths[0];
                 name = Path.GetFileName(fp);
-                if (string.IsNullOrEmpty(name)) name = fp; // drive root
+                if (string.IsNullOrEmpty(name))
+                {
+                    name = fp;
+                }
                 location = Path.GetDirectoryName(fp) ?? fp;
-                
+
                 if (File.Exists(fp))
                 {
                     var ext = Path.GetExtension(fp);
-                    type = ext.Equals(".zip", StringComparison.OrdinalIgnoreCase) ? "Compressed (zipped) Folder" : $"{ext.ToUpperInvariant()} File";
-                    if (string.IsNullOrEmpty(ext)) type = "File";
+                    type = ext.Equals(".zip", StringComparison.OrdinalIgnoreCase)
+                        ? "Compressed (zipped) Folder"
+                        : string.IsNullOrEmpty(ext) ? "File" : $"{ext.ToUpperInvariant()} File";
                 }
                 else
                 {
@@ -935,8 +1211,8 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
             }
             else
             {
-                name = $"{fullPaths.Count} Items Selected";
-                location = Path.GetDirectoryName(fullPaths[0]) ?? "";
+                name = $"{existingCount} Items Selected";
+                location = Path.GetDirectoryName(fullPaths[0]) ?? string.Empty;
                 type = "Multiple Types";
             }
 
@@ -955,10 +1231,48 @@ return new WebFileExplorer.Shared.Models.PagedResult<FileSystemItem> { Items = S
                 isSystem,
                 isArchiveProp
             );
-
         }, cancellationToken);
     }
+
+    private static void MergeAttributes(
+        FileAttributes attrs,
+        DateTime createdUtc,
+        DateTime modifiedUtc,
+        DateTime accessedUtc,
+        ref bool first,
+        ref bool? isHidden,
+        ref bool? isReadOnly,
+        ref bool? isSystem,
+        ref bool? isArchiveProp,
+        ref DateTimeOffset? created,
+        ref DateTimeOffset? modified,
+        ref DateTimeOffset? accessed)
+    {
+        bool h = (attrs & FileAttributes.Hidden) == FileAttributes.Hidden;
+        bool r = (attrs & FileAttributes.ReadOnly) == FileAttributes.ReadOnly;
+        bool s = (attrs & FileAttributes.System) == FileAttributes.System;
+        bool a = (attrs & FileAttributes.Archive) == FileAttributes.Archive;
+
+        if (first)
+        {
+            isHidden = h;
+            isReadOnly = r;
+            isSystem = s;
+            isArchiveProp = a;
+            created = createdUtc;
+            modified = modifiedUtc;
+            accessed = accessedUtc;
+            first = false;
+        }
+        else
+        {
+            if (isHidden != h) isHidden = null;
+            if (isReadOnly != r) isReadOnly = null;
+            if (isSystem != s) isSystem = null;
+            if (isArchiveProp != a) isArchiveProp = null;
+            created = null;
+            modified = null;
+            accessed = null;
+        }
+    }
 }
-
-
-

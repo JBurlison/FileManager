@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -21,16 +22,20 @@ public class FileExplorerControllerPhase7Tests
         _providerMock = new Mock<IFileSystemProvider>();
         _archiveServiceMock = new Mock<IArchiveService>();
         _loggerMock = new Mock<ILogger<FileExplorerController>>();
-        _controller = new FileExplorerController(_providerMock.Object, _archiveServiceMock.Object, WebFileExplorer.Tests.Unit.Controllers.MockHelper.GetMockRecycleBinService(), _loggerMock.Object);
+        _controller = new FileExplorerController(_providerMock.Object, _archiveServiceMock.Object, MockHelper.GetMockRecycleBinService(), _loggerMock.Object)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext()
+            }
+        };
     }
 
     [TestMethod]
     public async Task Download_EmptyPath_ReturnsBadRequest()
     {
-        // Act
         var result = await _controller.Download(string.Empty);
 
-        // Assert
         var badRequestResult = result as BadRequestObjectResult;
         Assert.IsNotNull(badRequestResult);
         Assert.AreEqual("Path is required.", badRequestResult.Value);
@@ -39,73 +44,95 @@ public class FileExplorerControllerPhase7Tests
     [TestMethod]
     public async Task Download_FileNotFound_ReturnsNotFound()
     {
-        // Arrange
         var path = "C:\\Missing\\file.txt";
         _providerMock.Setup(x => x.GetFileStreamAsync(path, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Result<Stream>.Failure("File not found."));
+            .ReturnsAsync(Result<Stream>.Failure("File not found.", ResultErrorCodes.NotFound));
 
-        // Act
         var result = await _controller.Download(path);
 
-        // Assert
         var notFoundResult = result as NotFoundObjectResult;
         Assert.IsNotNull(notFoundResult);
         Assert.AreEqual("File not found.", notFoundResult.Value);
     }
 
     [TestMethod]
+    public async Task Download_Unauthorized_ReturnsForbidden()
+    {
+        var path = "C:\\Secret\\file.txt";
+        _providerMock.Setup(x => x.GetFileStreamAsync(path, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Result<Stream>.Failure("Access denied.", ResultErrorCodes.Forbidden));
+
+        var result = await _controller.Download(path);
+
+        var objectResult = result as ObjectResult;
+        Assert.IsNotNull(objectResult);
+        Assert.AreEqual(403, objectResult.StatusCode);
+    }
+
+    [TestMethod]
     public async Task Download_ValidPath_ReturnsFileStreamResult()
     {
-        // Arrange
         var path = "C:\\Data\\file.txt";
         var stream = new MemoryStream();
         _providerMock.Setup(x => x.GetFileStreamAsync(path, It.IsAny<CancellationToken>()))
             .ReturnsAsync(Result<Stream>.Success(stream));
 
-        // Act
         var result = await _controller.Download(path);
 
-        // Assert
         var fileResult = result as FileStreamResult;
         Assert.IsNotNull(fileResult);
         Assert.AreEqual("text/plain", fileResult.ContentType);
         Assert.AreEqual("file.txt", fileResult.FileDownloadName);
+        Assert.IsTrue(fileResult.EnableRangeProcessing);
+        Assert.AreEqual("nosniff", _controller.Response.Headers["X-Content-Type-Options"].ToString());
         Assert.AreSame(stream, fileResult.FileStream);
     }
 
     [TestMethod]
     public async Task Download_HtmlInline_ForcesTextPlain()
     {
-        // Arrange
         var path = "C:\\Data\\index.html";
         var stream = new MemoryStream();
         _providerMock.Setup(x => x.GetFileStreamAsync(path, It.IsAny<CancellationToken>()))
             .ReturnsAsync(Result<Stream>.Success(stream));
 
-        // Act
         var result = await _controller.Download(path, inline: true);
 
-        // Assert
         var fileResult = result as FileStreamResult;
         Assert.IsNotNull(fileResult);
         Assert.AreEqual("text/plain", fileResult.ContentType);
-        Assert.IsNull(fileResult.FileDownloadName); // No download name for inline
+        Assert.IsTrue(string.IsNullOrEmpty(fileResult.FileDownloadName));
+        Assert.AreEqual("nosniff", _controller.Response.Headers["X-Content-Type-Options"].ToString());
         Assert.AreSame(stream, fileResult.FileStream);
+    }
+
+    [TestMethod]
+    [DataRow("C:\\Data\\script.js")]
+    [DataRow("C:\\Data\\module.mjs")]
+    [DataRow("C:\\Data\\vector.svg")]
+    public async Task Download_DangerousInlineTypes_ForceTextPlain(string path)
+    {
+        var stream = new MemoryStream();
+        _providerMock.Setup(x => x.GetFileStreamAsync(path, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Result<Stream>.Success(stream));
+
+        var result = await _controller.Download(path, inline: true);
+
+        var fileResult = result as FileStreamResult;
+        Assert.IsNotNull(fileResult);
+        Assert.AreEqual("text/plain", fileResult.ContentType);
     }
 
     [TestMethod]
     public async Task Download_UnknownExtension_UsesOctetStream()
     {
-        // Arrange
         var path = "C:\\Data\\file.unknown";
         var stream = new MemoryStream();
         _providerMock.Setup(x => x.GetFileStreamAsync(path, It.IsAny<CancellationToken>()))
             .ReturnsAsync(Result<Stream>.Success(stream));
 
-        // Act
         var result = await _controller.Download(path);
 
-        // Assert
         var fileResult = result as FileStreamResult;
         Assert.IsNotNull(fileResult);
         Assert.AreEqual("application/octet-stream", fileResult.ContentType);

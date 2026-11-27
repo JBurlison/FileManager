@@ -17,6 +17,8 @@ public class HomeTests : BunitContext
 {
     private IRenderedComponent<Home> SetupAndRender(Func<HttpRequestMessage, HttpResponseMessage>? mockHttpHandler = null)
     {
+        JSInterop.Mode = JSRuntimeMode.Loose;
+
         var mockHttp = new CustomMockHttpMessageHandler(mockHttpHandler);
         var httpClient = new HttpClient(mockHttp)
         {
@@ -25,8 +27,6 @@ public class HomeTests : BunitContext
 
         Services.AddSingleton(httpClient);
         Services.AddSingleton(new Mock<ILogger<Home>>().Object);
-        
-        Services.AddSingleton(new ClipboardStateContainer());
         Services.AddSingleton(new ClipboardStateContainer());
         Services.AddScoped<DialogService>();
         Services.AddScoped<NotificationService>();
@@ -51,21 +51,6 @@ public class HomeTests : BunitContext
         return args;
     }
 
-    private TreeEventArgs CreateTreeEventArgs(object value)
-    {
-        var args = new TreeEventArgs();
-        var prop = typeof(TreeEventArgs).GetProperty("Value", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
-        if (prop != null && prop.CanWrite)
-        {
-            prop.SetValue(args, value);
-        }
-        else
-        {
-            typeof(TreeEventArgs).GetField("<Value>k__BackingField", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.SetValue(args, value);
-        }
-        return args;
-    }
-
     [TestMethod]
     [TestCategory("Unit")]
     public void Home_WhenRendered_ShowsSplitterAndTree()
@@ -73,30 +58,28 @@ public class HomeTests : BunitContext
         var cut = SetupAndRender();
 
         var splitters = cut.FindAll(".rz-splitter");
-        Assert.IsNotNull(splitters);
         Assert.IsGreaterThanOrEqualTo(1, splitters.Count, "Expected a RadzenSplitter to be rendered.");
 
         var panes = cut.FindAll(".rz-splitter-pane");
-        Assert.IsNotNull(panes);
         Assert.IsGreaterThanOrEqualTo(2, panes.Count, "Expected at least two splitter panes for nav and content.");
-        
-        cut.WaitForState(() => cut.FindAll(".rz-tree").Count > 0, TimeSpan.FromSeconds(2));
-        var tree = cut.Find(".rz-tree");
-        Assert.IsNotNull(tree, "Expected RadzenTree to be rendered.");
+
+        cut.WaitForState(() => cut.FindAll(".tree-container .tree-node-row").Count > 0, TimeSpan.FromSeconds(2));
+        var tree = cut.Find(".tree-container");
+        Assert.IsNotNull(tree, "Expected navigation tree container to be rendered.");
     }
 
     [TestMethod]
     [TestCategory("Unit")]
     public void Home_RootNavigation_LoadsDirectoryItems()
     {
-        // Arrange
         var mockHttp = (HttpRequestMessage req) =>
         {
             if (req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/list?path=C%3A%5C"))
             {
                 var items = new PagedResult<FileSystemItem>
                 {
-                    Items = [new FileSystemItem("Folder1", "C:\\Folder1", FileSystemItemType.Folder, 0, DateTime.Now, false)]
+                    Items = [new FileSystemItem("Folder1", "C:\\Folder1", FileSystemItemType.Folder, 0, DateTime.Now, false)],
+                    TotalCount = 1
                 };
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
@@ -106,59 +89,51 @@ public class HomeTests : BunitContext
             return null!;
         };
         var cut = SetupAndRender(mockHttp);
-        cut.WaitForState(() => cut.FindAll(".rz-tree").Count > 0, TimeSpan.FromSeconds(2));
+        cut.WaitForState(() => cut.FindAll(".tree-node-row").Count > 0, TimeSpan.FromSeconds(2));
 
-        // Act
-        // Simulate tree node selection
-        var tree = cut.FindComponent<RadzenTree>();
-        cut.InvokeAsync(() => tree.Instance.Change.InvokeAsync(CreateTreeEventArgs(new DriveItem("C:", "C:\\", 0, 0))));
+        var cNode = cut.FindAll(".tree-node-row").First(n => n.TextContent.Contains("C:"));
+        cNode.Click();
 
-        // Assert
-        cut.WaitForState(() => cut.FindAll(".rz-datatable, .rz-grid-table, .rz-data-grid").Count > 0, TimeSpan.FromSeconds(2));
-        var gridStr = cut.Markup;
-        Assert.Contains("Folder1", gridStr, "Expected the grid to show 'Folder1' from the loaded root.");
+        cut.WaitForState(() => cut.Markup.Contains("Folder1"), TimeSpan.FromSeconds(2));
+        Assert.Contains("Folder1", cut.Markup, "Expected the grid to show 'Folder1' from the loaded root.");
     }
 
     [TestMethod]
     [TestCategory("Unit")]
     public void Home_FolderDoubleClick_NavigatesToFolder()
     {
-        // Arrange
         var mockHttp = (HttpRequestMessage req) =>
         {
-            if (req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/list?path=C%3A%5C"))
-            {
-                var items = new PagedResult<FileSystemItem>
-                {
-                    Items = [new FileSystemItem("Subfolder", "C:\\Subfolder", FileSystemItemType.Folder, 0, DateTime.Now, false)]
-                };
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(items)) };
-            }
             if (req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/list?path=C%3A%5CSubfolder"))
             {
                 var subItems = new PagedResult<FileSystemItem>
                 {
-                    Items = [new FileSystemItem("File.txt", "C:\\Subfolder\\File.txt", FileSystemItemType.File, 1024, DateTime.Now, false)]
+                    Items = [new FileSystemItem("File.txt", "C:\\Subfolder\\File.txt", FileSystemItemType.File, 1024, DateTime.Now, false)],
+                    TotalCount = 1
                 };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(subItems)) };
+            }
+            if (req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/list?path=C%3A%5C"))
+            {
+                var items = new PagedResult<FileSystemItem>
+                {
+                    Items = [new FileSystemItem("Subfolder", "C:\\Subfolder", FileSystemItemType.Folder, 0, DateTime.Now, false)],
+                    TotalCount = 1
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(items)) };
             }
             return null!;
         };
         var cut = SetupAndRender(mockHttp);
-        cut.WaitForState(() => cut.FindAll(".rz-tree").Count > 0, TimeSpan.FromSeconds(2));
+        cut.WaitForState(() => cut.FindAll(".tree-node-row").Count > 0, TimeSpan.FromSeconds(2));
 
-        // Act
-        // Load root first
-        var tree = cut.FindComponent<RadzenTree>();
-        cut.InvokeAsync(() => tree.Instance.Change.InvokeAsync(CreateTreeEventArgs(new DriveItem("C:", "C:\\", 0, 0))));
+        cut.FindAll(".tree-node-row").First(n => n.TextContent.Contains("C:")).Click();
         cut.WaitForState(() => cut.Markup.Contains("Subfolder"), TimeSpan.FromSeconds(2));
 
-        // Simulate double-click on row (Bunit component interaction)
         var grid = cut.FindComponent<RadzenDataGrid<FileSystemItem>>();
         var folderItem = new FileSystemItem("Subfolder", "C:\\Subfolder", FileSystemItemType.Folder, 0, DateTime.Now, false);
-        cut.InvokeAsync(() => grid.Instance.RowDoubleClick.InvokeAsync(CreateMouseEventArgs<FileSystemItem>(folderItem)));
+        cut.InvokeAsync(() => grid.Instance.RowDoubleClick.InvokeAsync(CreateMouseEventArgs(folderItem)));
 
-        // Assert
         cut.WaitForState(() => cut.Markup.Contains("File.txt"), TimeSpan.FromSeconds(2));
         Assert.Contains("File.txt", cut.Markup, "Expected details view to navigate into Subfolder and show File.txt");
     }
@@ -167,14 +142,14 @@ public class HomeTests : BunitContext
     [TestCategory("Unit")]
     public void Home_AddressBarNavigation_LoadsDirectoryItems()
     {
-        // Arrange
         var mockHttp = (HttpRequestMessage req) =>
         {
             if (req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/list?path=D%3A%5CExplicitPath"))
             {
                 var items = new PagedResult<FileSystemItem>
                 {
-                    Items = [new FileSystemItem("Doc.pdf", "D:\\ExplicitPath\\Doc.pdf", FileSystemItemType.File, 2048, DateTime.Now, false)]
+                    Items = [new FileSystemItem("Doc.pdf", "D:\\ExplicitPath\\Doc.pdf", FileSystemItemType.File, 2048, DateTime.Now, false)],
+                    TotalCount = 1
                 };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(items)) };
             }
@@ -182,21 +157,10 @@ public class HomeTests : BunitContext
         };
         var cut = SetupAndRender(mockHttp);
 
-        // Act
-        var input = cut.Find("input.rz-textbox");
+        var input = cut.Find("#address-input");
         input.Change("D:\\ExplicitPath");
-        var buttons = cut.FindAll("button.rz-button");
-        // We know Go button has 'keyboard_return' icon
-        foreach (var btn in buttons)
-        {
-            if (btn.InnerHtml.Contains("keyboard_return"))
-            {
-                btn.Click();
-                break;
-            }
-        }
+        cut.Find("button[title='Go']").Click();
 
-        // Assert
         cut.WaitForState(() => cut.Markup.Contains("Doc.pdf"), TimeSpan.FromSeconds(2));
         Assert.Contains("Doc.pdf", cut.Markup, "Expected grid to display file from explicit address bar navigation");
     }
@@ -205,7 +169,6 @@ public class HomeTests : BunitContext
     [TestCategory("Unit")]
     public void Home_InvalidPath_ShowsErrorMessage()
     {
-        // Arrange
         var mockHttp = (HttpRequestMessage req) =>
         {
             if (req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/list?path=Z%3A%5CInvalid"))
@@ -216,38 +179,36 @@ public class HomeTests : BunitContext
         };
         var cut = SetupAndRender(mockHttp);
 
-        // Act
-        var input = cut.Find("input.rz-textbox");
+        var input = cut.Find("#address-input");
         input.Change("Z:\\Invalid");
-        input.KeyUp("Enter");
+        cut.Find("button[title='Go']").Click();
 
-        // Assert
-        cut.WaitForState(() => cut.FindAll(".rz-alert-danger").Count > 0, TimeSpan.FromSeconds(2));
-        var alert = cut.Find(".rz-alert-danger");
-        Assert.Contains("Access Denied", alert.InnerHtml, "Expected forbidden error message on invalid path");
+        cut.WaitForState(() => cut.FindComponents<RadzenAlert>().Count > 0, TimeSpan.FromSeconds(2));
+        var alert = cut.FindComponent<RadzenAlert>();
+        Assert.Contains("Access Denied", alert.Markup, "Expected forbidden error message on invalid path");
     }
 
     [TestMethod]
     [TestCategory("Unit")]
     public void Home_DirectoryLoad_UpdatesBreadcrumbs()
     {
-        // Arrange
         var mockHttp = (HttpRequestMessage req) =>
         {
             if (req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/list?path=" + Uri.EscapeDataString("C:\\Users\\Test")))
             {
-                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new PagedResult<FileSystemItem> { Items = [], TotalCount = 0 }))
+                };
             }
             return null!;
         };
         var cut = SetupAndRender(mockHttp);
 
-        // Act
-        var input = cut.Find("input.rz-textbox");
+        var input = cut.Find("#address-input");
         input.Change("C:\\Users\\Test");
-        input.KeyUp("Enter");
+        cut.Find("button[title='Go']").Click();
 
-        // Assert
         cut.WaitForState(() => cut.FindAll(".rz-breadcrumb-item").Count > 2, TimeSpan.FromSeconds(2));
         var breadcrumbsHtml = cut.Find(".rz-breadcrumb").InnerHtml;
         Assert.IsTrue(breadcrumbsHtml.Contains("Users") && breadcrumbsHtml.Contains("Test"), "Expected breadcrumb items for each path segment");
@@ -257,28 +218,25 @@ public class HomeTests : BunitContext
     [TestCategory("Unit")]
     public void Home_DetailsGrid_DisplaysExpectedColumns()
     {
-        // Arrange
         var mockHttp = (HttpRequestMessage req) =>
         {
             if (req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/list?path=C%3A%5C"))
             {
                 var items = new PagedResult<FileSystemItem>
                 {
-                    Items = [new FileSystemItem("File1", "C:\\File1", FileSystemItemType.File, 1234, DateTime.Now, false)]
+                    Items = [new FileSystemItem("File1", "C:\\File1", FileSystemItemType.File, 1234, DateTime.Now, false)],
+                    TotalCount = 1
                 };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(items)) };
             }
             return null!;
         };
         var cut = SetupAndRender(mockHttp);
-        cut.WaitForState(() => cut.FindAll(".rz-tree").Count > 0, TimeSpan.FromSeconds(2));
+        cut.WaitForState(() => cut.FindAll(".tree-node-row").Count > 0, TimeSpan.FromSeconds(2));
 
-        // Act
-        var tree = cut.FindComponent<RadzenTree>();
-        cut.InvokeAsync(() => tree.Instance.Change.InvokeAsync(CreateTreeEventArgs(new DriveItem("C:", "C:\\", 0, 0))));
+        cut.FindAll(".tree-node-row").First(n => n.TextContent.Contains("C:")).Click();
         cut.WaitForState(() => cut.FindAll(".rz-column-title").Count > 0, TimeSpan.FromSeconds(2));
 
-        // Assert
         var headers = cut.FindAll(".rz-column-title");
         var headersHtml = string.Join(" ", headers.Select(h => h.InnerHtml));
         Assert.Contains("Name", headersHtml, "Expected Name column");
@@ -315,17 +273,25 @@ public class CustomMockHttpMessageHandler : HttpMessageHandler
                 new DriveItem("C:", "C:\\", 0, 0),
                 new DriveItem("D:", "D:\\", 0, 0)
             };
-            
+
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(JsonSerializer.Serialize(roots))
             });
         }
 
+        if (request.RequestUri.PathAndQuery.Contains("api/fileexplorer/recyclebin/capabilities"))
+        {
+            var caps = new RecycleBinCapabilities(true, false);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(caps))
+            });
+        }
+
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
-            Content = new StringContent("[]")
+            Content = new StringContent(JsonSerializer.Serialize(new PagedResult<FileSystemItem> { Items = [], TotalCount = 0 }))
         });
     }
 }
-

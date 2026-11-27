@@ -8,7 +8,7 @@ namespace WebFileExplorer.Server;
 /// Supported entry formats (evaluated in order):
 ///   * CIDR notation, e.g. "10.0.0.0/24" or "fe80::/10"
 ///   * Exact IP literal, e.g. "127.0.0.1"
-///   * Legacy string prefix, e.g. "10.0.0." (retained for backward compatibility)
+///   * Legacy delimiter-terminated prefix, e.g. "10.0.0." or "fe80:" (retained for backward compatibility)
 /// IPv4-mapped IPv6 addresses are normalized to IPv4 before matching.
 /// </summary>
 internal sealed class IpAllowList
@@ -20,24 +20,30 @@ internal sealed class IpAllowList
         var parsed = new List<Entry>();
         foreach (var raw in rawEntries)
         {
-            if (string.IsNullOrWhiteSpace(raw))
+            var trimmed = raw?.Trim();
+            if (string.IsNullOrEmpty(trimmed))
             {
                 continue;
             }
 
-            if (TryParseCidr(raw, out var cidr))
+            if (TryParseCidr(trimmed, out var cidr))
             {
                 parsed.Add(cidr);
                 continue;
             }
 
-            if (IPAddress.TryParse(raw, out var exact))
+            if (TryParseExactIp(trimmed, out var exact))
             {
                 parsed.Add(Entry.ForExact(exact));
                 continue;
             }
 
-            parsed.Add(Entry.ForLegacyPrefix(raw));
+            // Require a trailing octet/group delimiter on legacy prefixes so "10.1"
+            // cannot accidentally match "10.10.0.1" or "10.199.x.x".
+            if (trimmed.EndsWith('.') || trimmed.EndsWith(':'))
+            {
+                parsed.Add(Entry.ForLegacyPrefix(trimmed));
+            }
         }
 
         _entries = parsed;
@@ -65,12 +71,6 @@ internal sealed class IpAllowList
         return false;
     }
 
-    /// <summary>
-    /// Returns true if any entry could plausibly be satisfied by an IPv4 address assigned to a local interface.
-    /// Used by <see cref="Configuration.NetworkBindingExtensions"/> while scanning interfaces for a binding address.
-    /// </summary>
-    public bool MatchesAny(IPAddress address) => Matches(address);
-
     private static IPAddress Normalize(IPAddress address)
     {
         if (address.AddressFamily == AddressFamily.InterNetworkV6 && address.IsIPv4MappedToIPv6)
@@ -78,6 +78,20 @@ internal sealed class IpAllowList
             return address.MapToIPv4();
         }
         return address;
+    }
+
+    private static bool TryParseExactIp(string raw, out IPAddress address)
+    {
+        address = IPAddress.None;
+
+        // Avoid BSD shorthand parsing where IPAddress.TryParse("10.1") parses as 10.0.0.1.
+        bool isIpv6 = raw.Contains(':');
+        if (!isIpv6 && raw.Count(c => c == '.') != 3)
+        {
+            return false;
+        }
+
+        return IPAddress.TryParse(raw, out address!);
     }
 
     private static bool TryParseCidr(string raw, out Entry entry)
@@ -158,7 +172,7 @@ internal sealed class IpAllowList
                     var candidateBytes = candidate.GetAddressBytes();
                     return PrefixEquals(candidateBytes, _networkBytes!, _maskBits);
                 case EntryKind.LegacyPrefix:
-                    return candidate.ToString().StartsWith(_legacyPrefix!, StringComparison.Ordinal);
+                    return candidate.ToString().StartsWith(_legacyPrefix!, StringComparison.OrdinalIgnoreCase);
                 default:
                     return false;
             }

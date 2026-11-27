@@ -1,9 +1,12 @@
 @using static WebFileExplorer.Client.Pages.Home
 
 <div class="tree-node">
-    <div class="tree-node-row @(IsSelected ? "selected" : "")" 
+    <div class="tree-node-row @(IsSelected ? "selected" : "")"
          @onclick="@(() => OnNodeClick.InvokeAsync(Node))"
-         @onclick:stopPropagation="true">
+         @onclick:stopPropagation="true"
+         @oncontextmenu="@(e => OnNodeContextMenu.InvokeAsync((e, Node)))"
+         @oncontextmenu:preventDefault="true"
+         @oncontextmenu:stopPropagation="true">
         <span class="tree-toggle" @onclick="@OnToggle" @onclick:stopPropagation="true">
             @if (Node.Path != "::RecycleBin::" && (Node.Children.Any() || !Node.ChildrenLoaded))
             {
@@ -14,7 +17,7 @@
                 <span style="width: 16px; display: inline-block;"></span>
             }
         </span>
-        <RadzenIcon Icon="@(Node.Path == "::RecycleBin::" ? "delete" : "folder")" 
+        <RadzenIcon Icon="@(Node.Path == "::RecycleBin::" ? "delete" : "folder")"
                     Style="font-size: 16px; margin-right: 4px; color: #ffca28;" />
         <span class="tree-node-name">@Node.Name</span>
     </div>
@@ -23,11 +26,12 @@
         <div class="tree-children" style="padding-left: 16px;">
             @foreach (var child in Node.Children)
             {
-                <TreeNodeComponent Node="@child" 
-                                  ExpandedNodes="@ExpandedNodes" 
+                <TreeNodeComponent Node="@child"
+                                  ExpandedNodes="@ExpandedNodes"
                                   SelectedNode="@SelectedNode"
                                   OnNodeClick="@OnNodeClick"
-                                  OnNodeToggle="@OnNodeToggle" />
+                                  OnNodeToggle="@OnNodeToggle"
+                                  OnNodeContextMenu="@OnNodeContextMenu" />
             }
         </div>
     }
@@ -39,6 +43,7 @@
     [Parameter] public TreeNodeObj? SelectedNode { get; set; }
     [Parameter] public EventCallback<TreeNodeObj> OnNodeClick { get; set; }
     [Parameter] public EventCallback<TreeNodeObj> OnNodeToggle { get; set; }
+    [Parameter] public EventCallback<(MouseEventArgs Args, TreeNodeObj Node)> OnNodeContextMenu { get; set; }
 
     private bool IsExpanded => ExpandedNodes.Contains(Node.Path);
     private bool IsSelected => SelectedNode?.Path == Node.Path;

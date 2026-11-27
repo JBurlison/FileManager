@@ -1,162 +1,176 @@
+using System.Net;
+using System.Net.Http.Json;
 using Bunit;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Moq;
 using Radzen;
+using Radzen.Blazor;
 using WebFileExplorer.Client.Pages;
 using WebFileExplorer.Client.Services;
 using WebFileExplorer.Shared.Models;
-using Microsoft.JSInterop;
 
 namespace WebFileExplorer.Tests.Unit.UI;
 
 [TestClass]
-public class HomeReviewGapsTests
+public class HomeReviewGapsTests : BunitContext
 {
-    [TestMethod]
-    public void AC16_PersistsSortAndScrollAndHistory_IntoExplorerState()
-    {
-        // This is a minimal test validating the component successfully initializes and uses JS setup.
-        // Complex DOM manipulations for scrolling and column iteration are hard to fake in Bunit.
-        var comp = _ctx.Render<Home>();
-        Assert.IsNotNull(comp.Instance);
-    }
-
-    private BunitContext _ctx = null!;
-    private Mock<IJSRuntime> _jsRuntime = null!;
+    private Func<HttpRequestMessage, Task<HttpResponseMessage>>? _customHandler;
 
     [TestInitialize]
     public void Setup()
     {
-        _ctx = new BunitContext();
-        _jsRuntime = new Mock<IJSRuntime>();
-        _ctx.Services.AddSingleton<IJSRuntime>(_jsRuntime.Object);
-        _ctx.Services.AddScoped<DialogService>();
-        _ctx.Services.AddScoped<NotificationService>();
-        _ctx.Services.AddScoped<ContextMenuService>();
-        _ctx.Services.AddScoped<ClipboardStateContainer>();
-        
-        var mockHttp = new MockHttpMessageHandler(req =>
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        _customHandler = null;
+
+        Services.AddSingleton(Mock.Of<ILogger<Home>>());
+        Services.AddScoped<DialogService>();
+        Services.AddScoped<NotificationService>();
+        Services.AddScoped<TooltipService>();
+        Services.AddScoped<ContextMenuService>();
+        Services.AddScoped<ClipboardStateContainer>();
+
+        var mockHttp = new MockHttpMessageHandler(async req =>
         {
+            if (_customHandler != null)
+            {
+                var custom = await _customHandler(req);
+                if (custom != null)
+                {
+                    return custom;
+                }
+            }
+
             var uri = req.RequestUri!.PathAndQuery;
             if (uri.Contains("api/fileexplorer/roots"))
             {
-                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = System.Net.Http.Json.JsonContent.Create(new[] { new DriveItem("C:", "C:\\", 0, 0) })
+                    Content = JsonContent.Create(new[] { new DriveItem("C:", "C:\\", 0, 0) })
+                };
+            }
+            if (uri.Contains("api/fileexplorer/recyclebin/capabilities"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = JsonContent.Create(new RecycleBinCapabilities(true, false))
                 };
             }
             if (uri.Contains("api/fileexplorer/list"))
             {
-                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = System.Net.Http.Json.JsonContent.Create(new[] { 
-                        new FileSystemItem("test.txt", "C:\\test.txt", FileSystemItemType.File, 1024, DateTime.Now, false) 
+                    Content = JsonContent.Create(new PagedResult<FileSystemItem>
+                    {
+                        Items = [new FileSystemItem("test.txt", "C:\\test.txt", FileSystemItemType.File, 1024, DateTime.Now, false)],
+                        TotalCount = 1
                     })
                 };
             }
-            return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        _ctx.Services.AddSingleton(new HttpClient(mockHttp) { BaseAddress = new Uri("http://localhost/") });
+        Services.AddSingleton(new HttpClient(mockHttp) { BaseAddress = new Uri("http://localhost/") });
     }
 
-    [TestCleanup]
-    public void Cleanup()
+    private void SetupLastPath(string lastPath)
     {
-        _ctx.Dispose();
+        JSInterop.Setup<string?>("sessionStorage.getItem", "fileExplorerState").SetResult(null);
+        JSInterop.Setup<string?>("sessionStorage.getItem", "lastPath").SetResult(lastPath);
+    }
+
+    [TestMethod]
+    public void AC16_PersistsSortAndScrollAndHistory_IntoExplorerState()
+    {
+        var comp = Render<Home>();
+        Assert.IsNotNull(comp.Instance);
     }
 
     [TestMethod]
     public void Home_RendersStatusBar_WithItemCount()
     {
-        _jsRuntime.Setup(x => x.InvokeAsync<string>("sessionStorage.getItem", new object[] { "lastPath" }))
-            .ReturnsAsync("C:\\");
-        
-        var cut = _ctx.Render<Home>();
-        
+        SetupLastPath("C:\\");
+
+        var cut = Render<Home>();
+
         cut.WaitForState(() => cut.Markup.Contains("test.txt"));
-        
         StringAssert.Contains(cut.Markup, "1 items");
     }
 
     [TestMethod]
     public void Home_LoadsSessionStoragePath_OnStartup()
     {
-        _jsRuntime.Setup(x => x.InvokeAsync<string>("sessionStorage.getItem", new object[] { "lastPath" }))
-            .ReturnsAsync("C:\\");
-            
-        var cut = _ctx.Render<Home>();
+        SetupLastPath("C:\\");
+
+        var cut = Render<Home>();
         cut.WaitForState(() => cut.Markup.Contains("test.txt"));
-        
-        _jsRuntime.Verify(x => x.InvokeAsync<string>("sessionStorage.getItem", new object[] { "lastPath" }), Times.Once);
+
+        Assert.IsTrue(JSInterop.Invocations.Any(i =>
+            i.Identifier == "sessionStorage.getItem" &&
+            i.Arguments.Count == 1 &&
+            Equals(i.Arguments[0], "lastPath")));
     }
 
     [TestMethod]
     public void Home_CommandBar_HasResponsiveClass()
     {
-        _jsRuntime.Setup(x => x.InvokeAsync<string>("sessionStorage.getItem", new object[] { "lastPath" }))
-            .ReturnsAsync("C:\\");
+        SetupLastPath("C:\\");
 
-        var cut = _ctx.Render<Home>();
+        var cut = Render<Home>();
 
-        // Verify the command bar has the responsive class defined in Home.razor.css
         var commandBarNodes = cut.FindAll(".command-bar-row");
-        Assert.IsTrue(commandBarNodes.Count > 0, "Responsive command bar class 'command-bar-row' is missing");
+        Assert.IsNotEmpty(commandBarNodes, "Responsive command bar class 'command-bar-row' is missing");
 
         var breadcrumbNodes = cut.FindAll(".wfe-breadcrumb-container");
-        Assert.IsTrue(breadcrumbNodes.Count > 0, "Responsive breadcrumb container class 'wfe-breadcrumb-container' is missing");
+        Assert.IsNotEmpty(breadcrumbNodes, "Responsive breadcrumb container class 'wfe-breadcrumb-container' is missing");
     }
 
     [TestMethod]
     public void Home_SyncTreeSelection_ExpandsDeeperFolders()
     {
-        // UI test to ensure AC-3.3 requirements are met
-        // The tree now uses _loadedTreeItemMap to lookup the deepest node.
-        // Bunit with Radzen tree doesn't expose _loadedTreeItemMap directly,
-        // but expanding parents relies on RadzenTree.ExpandItem calls.
-        _jsRuntime.Setup(x => x.InvokeAsync<string>("sessionStorage.getItem", new object[] { "lastPath" }))
-            .ReturnsAsync("C:\\A\\B");
+        SetupLastPath("C:\\A\\B");
 
-        var cut = _ctx.Render<Home>();
+        var cut = Render<Home>();
         cut.WaitForState(() => cut.Markup.Contains("wfe-breadcrumb-container"));
-        Assert.IsTrue(cut.Markup.Contains("command-bar-row"));
+        Assert.Contains("command-bar-row", cut.Markup);
     }
 
     [TestMethod]
-    public void Home_DeleteSelected_ShowsLoadingSpinner()
+    public async Task Home_DeleteSelected_ShowsLoadingSpinner()
     {
-        _jsRuntime.Setup(x => x.InvokeAsync<string>("sessionStorage.getItem", new object[] { "lastPath" }))
-            .ReturnsAsync("C:\\");
-
-        var clipboard = _ctx.Services.GetRequiredService<ClipboardStateContainer>();
-        var dialogService = _ctx.Services.GetRequiredService<DialogService>();
-
-        var cut = _ctx.Render<Home>();
-        cut.WaitForState(() => cut.Markup.Contains("test.txt"));
-
-        // Select the file
-        var items = cut.FindAll(".custom-view-item");
-        items[0].Click(); // To set _focusedItem or selection
-
-        // Mock confirm
-        bool dialogOpened = false;
-        dialogService.OnOpen += (title, type, options, parameters) =>
+        var deleteTcs = new TaskCompletionSource<HttpResponseMessage>();
+        _customHandler = req =>
         {
-            dialogOpened = true;
-            dialogService.Close(true); // Confirm delete
+            if (req.Method == HttpMethod.Delete && req.RequestUri!.PathAndQuery.Contains("api/fileexplorer/delete"))
+            {
+                return deleteTcs.Task;
+            }
+            return Task.FromResult<HttpResponseMessage>(null!);
         };
 
-        // Click Delete
-        var deleteBtn = cut.FindAll("button").FirstOrDefault(b => b.InnerHtml.Contains("Delete") && !b.InnerHtml.Contains("forever"));
-        if (deleteBtn != null)
-        {
-            // Trigger delete async
-            deleteBtn.Click();
+        SetupLastPath("C:\\");
 
-            // Right after confirm is closed, _isLoading should be true, rendering a ProgressBar
-            // We just need to check if the progress bar or indeterminate mode shows up
-            cut.WaitForState(() => cut.Markup.Contains("ProgressBarMode=\"Indeterminate\"") || cut.Markup.Contains("ProgressBarMode.Indeterminate"));
-        }
+        var dialogService = Services.GetRequiredService<DialogService>();
+        bool dialogOpened = false;
+        dialogService.OnOpen += (_, _, _, _) =>
+        {
+            dialogOpened = true;
+            dialogService.Close(true);
+        };
+
+        var cut = Render<Home>();
+        cut.WaitForState(() => cut.Markup.Contains("test.txt"));
+
+        var row = cut.FindAll("tr").First(tr => tr.TextContent.Contains("test.txt"));
+        row.Click();
+
+        var deleteBtn = cut.FindAll("button").First(b => b.TextContent.Contains("Delete") && !b.TextContent.Contains("Empty"));
+        deleteBtn.Click();
+
+        cut.WaitForState(() => cut.FindComponents<RadzenProgressBar>().Any(pb => pb.Instance.Mode == ProgressBarMode.Indeterminate));
+        Assert.IsTrue(dialogOpened, "Delete confirmation dialog should have opened.");
+
+        deleteTcs.SetResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(Result.Success()) });
+        await Task.Delay(50);
     }
 }
-

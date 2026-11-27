@@ -1,6 +1,8 @@
 @page "/"
 @implements IDisposable
+@using System.Net
 @using WebFileExplorer.Shared.Models
+@using WebFileExplorer.Shared.Utilities
 @using Microsoft.Extensions.Logging
 @inject HttpClient Http
 @inject ILogger<Home> Logger
@@ -14,12 +16,12 @@
 <PageTitle>Web File Explorer</PageTitle>
 
 <div class="command-bar-row mb-3" role="toolbar" aria-label="Action Toolbar">
-    <RadzenButton Text="New Folder" Icon="create_new_folder" Click="@CreateFolderDialog" Disabled="@(string.IsNullOrEmpty(_currentPath))" Class="rz-mr-2" ButtonStyle="ButtonStyle.Primary" aria-label="Create New Folder" />
+    <RadzenButton Text="New Folder" Icon="create_new_folder" Click="@CreateFolderDialog" Disabled="@(string.IsNullOrEmpty(_currentPath) || IsRecycleBin)" Class="rz-mr-2" ButtonStyle="ButtonStyle.Primary" aria-label="Create New Folder" />
     <RadzenButton Text="Rename" Icon="edit" Click="@RenameDialog" Disabled="@(!CanRename)" Class="rz-mr-2" ButtonStyle="ButtonStyle.Light" aria-label="Rename Selected Item" />
     <RadzenButton Text="Delete" Icon="delete" Click="@(args => DeleteSelected(false))" Disabled="@(!CanDelete)" Class="rz-mr-4" ButtonStyle="ButtonStyle.Danger" aria-label="Delete Selected Items" />
 
     <RadzenButton Text="Restore" Icon="restore" Click="@RestoreSelected" Disabled="@(!CanRestore)" Class="rz-mr-2" ButtonStyle="ButtonStyle.Success" aria-label="Restore Selected Items" />
-    <RadzenButton Text="Empty Bin" Icon="delete_forever" Click="@EmptyRecycleBin" Disabled="@(!IsRecycleBin)" Class="rz-mr-4" ButtonStyle="ButtonStyle.Danger" aria-label="Empty Recycle Bin" />
+    <RadzenButton Text="Empty Bin" Icon="delete_forever" Click="@EmptyRecycleBin" Disabled="@(!CanEmptyRecycleBin)" Class="rz-mr-4" ButtonStyle="ButtonStyle.Danger" aria-label="Empty Recycle Bin" />
 
     <RadzenButton Text="Select All" Icon="select_all" Click="@SelectAllClick" Disabled="@(!CanSelectAll)" Class="rz-mr-2" ButtonStyle="ButtonStyle.Light" title="Select all items (Ctrl+A)" aria-label="Select All Items" />
     <RadzenButton Text="Cut" Icon="content_cut" Click="@CutSelected" Disabled="@(!CanCut)" Class="rz-mr-2" ButtonStyle="ButtonStyle.Light" aria-label="Cut Selected Items" />
@@ -34,8 +36,8 @@
         <RadzenButton Icon="keyboard_return" Click="@NavigateToAddress" title="Go" Class="rz-mr-4" />
     </div>
 
-    <RadzenTextBox id="search-input" @bind-Value="@_searchInput" class="rz-mr-2" Placeholder="Search..." @onkeyup="@OnSearchKeyUp" style="width: 150px;" Disabled="@(string.IsNullOrEmpty(_currentPath))" aria-label="Search items" />
-    <RadzenCheckBox @bind-Value=@_searchSubfolders Name="cbSearchSubfolders" Class="rz-mr-2" />
+    <RadzenTextBox id="search-input" @bind-Value="@_searchInput" class="rz-mr-2" Placeholder="Search..." @onkeyup="@OnSearchKeyUp" style="width: 150px;" Disabled="@(string.IsNullOrEmpty(_currentPath) || IsRecycleBin)" aria-label="Search items" />
+    <RadzenCheckBox @bind-Value=@_searchSubfolders Name="cbSearchSubfolders" Class="rz-mr-2" Disabled="@IsRecycleBin" />
     <RadzenLabel Text="Subfolders" Component="cbSearchSubfolders" Class="rz-mr-2" />
     @if (_isSearching)
     {
@@ -43,7 +45,7 @@
     }
     else
     {
-        <RadzenButton Icon="search" Click="@PerformSearch" title="Search" aria-label="Search" Class="rz-mr-4" Disabled="@(string.IsNullOrEmpty(_currentPath) || string.IsNullOrWhiteSpace(_searchInput))" />
+        <RadzenButton Icon="search" Click="@PerformSearch" title="Search" aria-label="Search" Class="rz-mr-4" Disabled="@(string.IsNullOrEmpty(_currentPath) || IsRecycleBin || string.IsNullOrWhiteSpace(_searchInput))" />
     }
 
     <RadzenSelectBar @bind-Value=@_viewMode TValue="string" Class="rz-mr-4" Change=@( (string args) => OnViewModeChanged(args) ) aria-label="Select View Mode">
@@ -73,11 +75,12 @@
                 <div class="tree-container" style="width: 100%;">
                     @foreach (var node in _treeNodes)
                     {
-                        <TreeNodeComponent Node="@node" 
-                                          ExpandedNodes="@_expandedNodes" 
+                        <TreeNodeComponent Node="@node"
+                                          ExpandedNodes="@_expandedNodes"
                                           SelectedNode="@_selectedTreeNode"
                                           OnNodeClick="@OnTreeNodeClick"
-                                          OnNodeToggle="@OnTreeNodeToggle" />
+                                          OnNodeToggle="@OnTreeNodeToggle"
+                                          OnNodeContextMenu="@(args => OnTreeContextMenu(args.Args, args.Node))" />
                     }
                 </div>
             }
@@ -95,7 +98,7 @@
                     }
                 </RadzenBreadCrumb>
             </div>
-            
+
             <div style="flex: 1; overflow: auto;">
                 @if (_isLoading)
                 {
@@ -109,14 +112,14 @@
                 }
                 else if (_currentItems != null)
                 {
-                    <div id="file-container" style="height: 100%;" tabindex="0" 
+                    <div id="file-container" style="height: 100%;" tabindex="0"
                          role="region" aria-label="File List"
                          @onkeydown="OnKeyDown"
                          @oncontextmenu="OnContainerContextMenu"
                          @oncontextmenu:preventDefault="true">
                         @if (_viewMode == "Details")
                         {
-                            <RadzenDataGrid @ref="_dataGrid" Data="@_currentItems"   TItem="FileSystemItem" 
+                            <RadzenDataGrid @ref="_dataGrid" Data="@_currentItems" TItem="FileSystemItem"
                                 RowDoubleClick="@OnRowDoubleClick" RowSelect="@OnRowSelect"
                                 RowRender="@OnRowRender"
                                 AllowSorting="true" Style="height: 100%"
@@ -125,9 +128,9 @@
                                 SelectionMode="DataGridSelectionMode.Multiple"
                                 @bind-Value=@_selectedItems>
                                 <Columns>
-                                    <RadzenDataGridColumn TItem="FileSystemItem" Property="Name" Title="Name">
+                                    <RadzenDataGridColumn TItem="FileSystemItem" Property="Name" Title="Name" SortOrder="@GetColumnSortOrder("Name")">
                                         <Template Context="item">
-                                            <div draggable="true" 
+                                            <div draggable="@(!IsRecycleBin ? "true" : "false")"
                                                  @ondragstart="@(e => OnDragStart(e, item))"
                                                  @ondrop="@(e => OnDrop(e, item))"
                                                  @ondragend="OnDragEnd"
@@ -142,23 +145,23 @@
                                     </RadzenDataGridColumn>
                                     @if (_isSearchResults)
                                     {
-                                        <RadzenDataGridColumn TItem="FileSystemItem" Property="FullPath" Title="Location">
+                                        <RadzenDataGridColumn TItem="FileSystemItem" Property="FullPath" Title="Location" SortOrder="@GetColumnSortOrder("FullPath")">
                                             <Template Context="item">
-                                                @(GetDirectoryName(item.FullPath))
+                                                @(ExplorerPath.GetDirectoryName(item.FullPath))
                                             </Template>
                                         </RadzenDataGridColumn>
                                     }
                                     @if (IsRecycleBin)
                                     {
-                                        <RadzenDataGridColumn TItem="FileSystemItem" Property="OriginalPath" Title="Original Path" />
-                                        <RadzenDataGridColumn TItem="FileSystemItem" Property="DeletionTime" Title="Date Deleted" FormatString="{0:g}" />
+                                        <RadzenDataGridColumn TItem="FileSystemItem" Property="OriginalPath" Title="Original Path" SortOrder="@GetColumnSortOrder("OriginalPath")" />
+                                        <RadzenDataGridColumn TItem="FileSystemItem" Property="DeletionTime" Title="Date Deleted" FormatString="{0:g}" SortOrder="@GetColumnSortOrder("DeletionTime")" />
                                     }
                                     else
                                     {
-                                        <RadzenDataGridColumn TItem="FileSystemItem" Property="LastModified" Title="Date Modified" FormatString="{0:g}" />
+                                        <RadzenDataGridColumn TItem="FileSystemItem" Property="LastModified" Title="Date Modified" FormatString="{0:g}" SortOrder="@GetColumnSortOrder("LastModified")" />
                                     }
-                                    <RadzenDataGridColumn TItem="FileSystemItem" Property="Type" Title="Type" />
-                                    <RadzenDataGridColumn TItem="FileSystemItem" Property="Size" Title="Size">
+                                    <RadzenDataGridColumn TItem="FileSystemItem" Property="Type" Title="Type" SortOrder="@GetColumnSortOrder("Type")" />
+                                    <RadzenDataGridColumn TItem="FileSystemItem" Property="Size" Title="Size" SortOrder="@GetColumnSortOrder("Size")">
                                         <Template Context="item">
                                             @(item.Type == FileSystemItemType.Folder ? "" : FormatSize(item.Size))
                                         </Template>
@@ -169,7 +172,7 @@
                         else
                         {
                             <div class="custom-view-container @(_viewMode.ToLower())" @onclick="ClearSelection" role="grid" aria-label="File Items">
-                                <Virtualize Items="@_currentItems.ToList()" Context="item">
+                                <Virtualize Items="@_currentItems" Context="item">
                                     @{
                                         bool isSelected = _selectedItems.Contains(item) || (_focusedItem == item && _selectedItems.Count == 0);
                                         bool isFocused = _focusedItem == item;
@@ -178,7 +181,7 @@
                                          role="row"
                                          aria-selected="@(isSelected ? "true" : "false")"
                                          aria-label="@($"{item.Name}, {(item.Type == FileSystemItemType.Folder ? "Folder" : "File")}, {(item.Type == FileSystemItemType.Folder ? "" : FormatSize(item.Size))}")"
-                                         draggable="true"
+                                         draggable="@(!IsRecycleBin ? "true" : "false")"
                                          @ondragstart="@(e => OnDragStart(e, item))"
                                          @ondrop="@(e => OnDrop(e, item))"
                                          @ondragend="OnDragEnd"
@@ -189,9 +192,9 @@
                                          @oncontextmenu="@(e => OnContextMenu(e, item))"
                                          @oncontextmenu:preventDefault="true"
                                          @onclick:stopPropagation="true">
-                                        @if (IsImageFile(item) && (_viewMode == "LargeIcons" || _viewMode == "MediumIcons"))
+                                        @if (!IsRecycleBin && IsImageFile(item) && (_viewMode == "LargeIcons" || _viewMode == "MediumIcons"))
                                         {
-                                            <img src="@($"api/fileexplorer/download?path={Uri.EscapeDataString(item.FullPath)}&inline=true")" 
+                                            <img src="@($"api/fileexplorer/download?path={Uri.EscapeDataString(item.FullPath)}&inline=true")"
                                                  class="item-thumbnail" alt="@item.Name" loading="lazy" />
                                         }
                                         else
@@ -209,7 +212,7 @@
             @if (_currentItems != null)
             {
                 <div class="status-bar d-flex align-items-center p-2 bg-light border-top" style="flex-shrink: 0;">
-                    <span class="rz-mr-4">@_currentItems.Count() items</span>
+                    <span class="rz-mr-4">@_currentItems.Count items</span>
                     @if (_selectedItems.Count > 0)
                     {
                         <span>@_selectedItems.Count items selected (@FormatSize(_selectedItems.Sum(i => i.Size)))</span>
@@ -226,23 +229,32 @@
     private const int ColumnsLargeIcons = 3;
     private const int ColumnsDefaultList = 1;
 
+    private static readonly System.Text.Json.JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
     private IEnumerable<DriveItem>? _roots;
-    private IEnumerable<FileSystemItem>? _currentItems;
+    private List<FileSystemItem>? _currentItems;
     private string? _currentPath;
+    private string? _lastQueryPath;
     private string _addressInput = "";
     private bool _isLoading = false;
     private string? _errorMessage = null;
+    private bool _allowEmptyRecycleBin = false;
 
     private string _viewMode = "Details";
     private bool _showHidden = false;
-    
+
     private string _searchInput = "";
     private bool _isSearching = false;
     private bool _isSearchResults = false;
     private bool _searchSubfolders = true;
-    private System.Threading.CancellationTokenSource? _searchCts;
-    private readonly System.Threading.CancellationTokenSource _lifetimeCts = new();
-    
+    private CancellationTokenSource? _searchCts;
+    private CancellationTokenSource? _loadCts;
+    private long _loadRequestId;
+    private readonly CancellationTokenSource _lifetimeCts = new();
+
     private RadzenDataGrid<FileSystemItem>? _dataGrid;
     private IList<FileSystemItem> _selectedItems = new List<FileSystemItem>();
     private FileSystemItem? _focusedItem;
@@ -254,14 +266,18 @@
     private List<string> _postLoadSelectionPaths = new();
     private string? _pendingSortProperty;
     private int? _pendingSortOrder;
+    private string? _appliedSortProperty;
+    private SortOrder? _appliedSortOrder;
     private double? _pendingScrollPosition;
-    
+
+    private SortOrder? GetColumnSortOrder(string property) =>
+        string.Equals(_appliedSortProperty, property, StringComparison.Ordinal) ? _appliedSortOrder : null;
+
     private List<string> _history = new();
     private int _historyIndex = -1;
     private string _typeBuffer = "";
-    private DateTime _lastTypeTime = DateTime.MinValue;
+    private DateTime _lastTypeTimeUtc = DateTime.MinValue;
 
-    private RadzenTree? _tree;
     private HashSet<string> _expandedNodes = new(StringComparer.OrdinalIgnoreCase);
 
     [Parameter]
@@ -270,10 +286,14 @@
 
     protected override async Task OnParametersSetAsync()
     {
-        if (Path != null && _currentPath != Path)
+        if (!string.Equals(Path, _lastQueryPath, StringComparison.Ordinal))
         {
-            await LoadDirectoryAsync(Path);
-            _addressInput = Path;
+            _lastQueryPath = Path;
+            if (!string.IsNullOrEmpty(Path) && _currentPath != Path)
+            {
+                await LoadDirectoryAsync(Path);
+                _addressInput = Path;
+            }
         }
     }
 
@@ -299,6 +319,20 @@
             _roots = Array.Empty<DriveItem>();
             _treeNodes = new();
         }
+
+        try
+        {
+            var capResponse = await Http.GetAsync("api/fileexplorer/recyclebin/capabilities");
+            if (capResponse.IsSuccessStatusCode)
+            {
+                var caps = await capResponse.Content.ReadFromJsonAsync<RecycleBinCapabilities>(JsonOptions);
+                _allowEmptyRecycleBin = caps?.AllowEmptyRecycleBin == true;
+            }
+        }
+        catch
+        {
+            _allowEmptyRecycleBin = false;
+        }
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -307,16 +341,15 @@
         {
             try
             {
-                var stateJson = await JS.InvokeAsync<string>("sessionStorage.getItem", "fileExplorerState");
+                var stateJson = await JS.InvokeAsync<string?>("sessionStorage.getItem", "fileExplorerState");
                 if (!string.IsNullOrEmpty(stateJson))
                 {
-                    var options = new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-                    var state = System.Text.Json.JsonSerializer.Deserialize<ExplorerState>(stateJson, options);
+                    var state = System.Text.Json.JsonSerializer.Deserialize<ExplorerState>(stateJson, JsonOptions);
                     if (state != null)
                     {
                         if (!string.IsNullOrEmpty(state.ViewMode)) _viewMode = state.ViewMode;
                         _showHidden = state.ShowHidden;
-                        
+
                         if (state.History != null)
                         {
                             _history = state.History;
@@ -338,20 +371,23 @@
                 }
                 else
                 {
-                    var lastPath = await JS.InvokeAsync<string>("sessionStorage.getItem", "lastPath");
+                    var lastPath = await JS.InvokeAsync<string?>("sessionStorage.getItem", "lastPath");
                     if (!string.IsNullOrEmpty(lastPath))
                     {
                         await LoadDirectoryAsync(lastPath);
                     }
                 }
             }
-            catch { }
+            catch
+            {
+                // Ignore sessionStorage unavailability during startup.
+            }
         }
 
         if (_needsKeyboardRegistration && _currentItems != null)
         {
             _needsKeyboardRegistration = false;
-            try 
+            try
             {
                 await JS.InvokeVoidAsync("registerKeyboardInterceptor", "file-container");
             }
@@ -375,19 +411,24 @@
         public double ScrollPosition { get; set; }
     }
 
+    private string GetScrollContainerSelector() =>
+        _viewMode == "Details" ? ".rz-data-grid-data" : "#file-container";
+
     private async Task SaveStateAsync()
     {
         try
         {
             var sortCol = _dataGrid?.ColumnsCollection?.FirstOrDefault(c => c.GetSortOrder() != null);
+            var sortOrder = sortCol?.GetSortOrder();
             double scrollPos = 0;
-            if (_viewMode == "List")
+
+            try
             {
-               try { scrollPos = await JS.InvokeAsync<double>("eval", "document.querySelector('.rz-data-grid-data')?.scrollTop || 0"); } catch { }
+                scrollPos = await JS.InvokeAsync<double>("fileExplorer.getScrollTop", GetScrollContainerSelector());
             }
-            else 
+            catch
             {
-               try { scrollPos = await JS.InvokeAsync<double>("eval", "document.getElementById('file-container')?.scrollTop || 0"); } catch { }
+                // Ignore scroll lookup failures in test environments.
             }
 
             var state = new ExplorerState
@@ -399,29 +440,35 @@
                 History = _history,
                 HistoryIndex = _historyIndex,
                 SortProperty = sortCol?.Property,
-                SortOrder = sortCol?.GetSortOrder() != null ? (int)sortCol.GetSortOrder() : null,
+                SortOrder = sortOrder.HasValue ? (int)sortOrder.Value : null,
                 ScrollPosition = scrollPos
             };
+
             var json = System.Text.Json.JsonSerializer.Serialize(state);
             await JS.InvokeVoidAsync("sessionStorage.setItem", "fileExplorerState", json);
             await JS.InvokeVoidAsync("sessionStorage.setItem", "lastPath", _currentPath);
         }
-        catch { }
+        catch
+        {
+            // Ignore sessionStorage failures.
+        }
     }
 
     private async Task OnRowDoubleClick(DataGridRowMouseEventArgs<FileSystemItem> args)
     {
-        if (args.Data?.Type == FileSystemItemType.Folder)
+        if (args.Data == null || IsRecycleBin) return;
+
+        if (args.Data.Type == FileSystemItemType.Folder)
         {
-            await LoadDirectoryAsync(args.Data.FullPath!);
+            await LoadDirectoryAsync(args.Data.FullPath);
         }
-        else if (args.Data?.Type == FileSystemItemType.File)
+        else if (args.Data.Type == FileSystemItemType.File || args.Data.Type == FileSystemItemType.Archive)
         {
             await PreviewOrDownload(args.Data);
         }
     }
 
-    private async Task OnAddressKeyUp(Microsoft.AspNetCore.Components.Web.KeyboardEventArgs args)
+    private async Task OnAddressKeyUp(KeyboardEventArgs args)
     {
         if (args.Key == "Enter")
         {
@@ -429,9 +476,9 @@
         }
     }
 
-    private async Task OnSearchKeyUp(Microsoft.AspNetCore.Components.Web.KeyboardEventArgs args)
+    private async Task OnSearchKeyUp(KeyboardEventArgs args)
     {
-        if (args.Key == "Enter" && !string.IsNullOrWhiteSpace(_searchInput) && !string.IsNullOrEmpty(_currentPath))
+        if (args.Key == "Enter" && !string.IsNullOrWhiteSpace(_searchInput) && !string.IsNullOrEmpty(_currentPath) && !IsRecycleBin)
         {
             await PerformSearch();
         }
@@ -451,12 +498,17 @@
 
     private async Task PerformSearch()
     {
-        if (string.IsNullOrWhiteSpace(_searchInput) || string.IsNullOrEmpty(_currentPath)) return;
+        if (string.IsNullOrWhiteSpace(_searchInput) || string.IsNullOrEmpty(_currentPath) || IsRecycleBin) return;
 
-        CancelSearch();
-
-        var cts = new System.Threading.CancellationTokenSource();
+        var previousCts = _searchCts;
+        var cts = new CancellationTokenSource();
         _searchCts = cts;
+        if (previousCts != null)
+        {
+            try { previousCts.Cancel(); } catch { }
+            previousCts.Dispose();
+        }
+
         var token = cts.Token;
 
         _isLoading = true;
@@ -472,64 +524,74 @@
             var uri = $"api/fileexplorer/search?path={Uri.EscapeDataString(_currentPath)}&q={Uri.EscapeDataString(_searchInput)}&showHidden={_showHidden}&recurse={_searchSubfolders}";
             var response = await Http.GetAsync(uri, token);
 
+            if (_searchCts != cts) return;
+
             if (response.IsSuccessStatusCode)
             {
-                var options = new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-                var result = await response.Content.ReadFromJsonAsync<WebFileExplorer.Shared.Models.PagedResult<FileSystemItem>>(options, cancellationToken: token);
+                var result = await response.Content.ReadFromJsonAsync<PagedResult<FileSystemItem>>(JsonOptions, cancellationToken: token);
                 var deserialized = result?.Items;
-                _currentItems = deserialized?.OrderBy(i => i.Type != FileSystemItemType.Folder).ThenBy(i => i.Name).ToList();
+                _currentItems = deserialized?.OrderBy(i => i.Type != FileSystemItemType.Folder).ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList() ?? new List<FileSystemItem>();
             }
             else
             {
-                if (response.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                if (response.StatusCode == HttpStatusCode.Forbidden)
+                {
                     _errorMessage = "Access Denied: You are not authorized to access this directory.";
+                }
                 else if ((int)response.StatusCode == 499)
                 {
-                    if (!string.IsNullOrEmpty(_currentPath)) {
+                    if (!string.IsNullOrEmpty(_currentPath))
+                    {
                         await LoadDirectoryAsync(_currentPath);
                         _errorMessage = "Search cancelled.";
                     }
                 }
                 else
+                {
                     _errorMessage = $"Error: {response.StatusCode}";
+                }
             }
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException)
         {
-            if (!string.IsNullOrEmpty(_currentPath)) {
+            // Only reload when explicitly cancelled by the user (not when superseded by a newer search or navigation).
+            if (_searchCts == null && _isSearchResults && !string.IsNullOrEmpty(_currentPath))
+            {
                 await LoadDirectoryAsync(_currentPath);
                 _errorMessage = "Search cancelled.";
             }
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Failed to perform search in {Path}", _currentPath);
-            _errorMessage = "An unexpected error occurred while searching.";
+            if (_searchCts == cts)
+            {
+                Logger.LogError(ex, "Failed to perform search in {Path}", _currentPath);
+                _errorMessage = "An unexpected error occurred while searching.";
+            }
         }
         finally
         {
-            _isLoading = false;
-            _isSearching = false;
-            
             if (_searchCts == cts)
             {
+                _isLoading = false;
+                _isSearching = false;
                 _searchCts.Dispose();
                 _searchCts = null;
+                StateHasChanged();
             }
-            
-            StateHasChanged();
         }
     }
 
     private void CancelSearch()
     {
-        if (_searchCts != null)
-        {
-            _searchCts.Cancel();
-            _searchCts.Dispose();
-            _searchCts = null;
-        }
+        var cts = _searchCts;
+        _searchCts = null;
         _isSearching = false;
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
     }
 
     private async Task NavigateToAddress()
@@ -546,8 +608,17 @@
         {
             try
             {
-                var parentPath = GetDirectoryName(_currentPath);
-                if (string.IsNullOrEmpty(parentPath) || parentPath == _currentPath)
+                if (IsRecycleBin)
+                {
+                    _currentPath = null;
+                    _currentItems = null;
+                    _addressInput = "";
+                    UpdateBreadcrumbs();
+                    return;
+                }
+
+                var parentPath = ExplorerPath.GetDirectoryName(_currentPath);
+                if (string.IsNullOrEmpty(parentPath) || string.Equals(parentPath, _currentPath, StringComparison.OrdinalIgnoreCase))
                 {
                     _currentPath = null;
                     _currentItems = null;
@@ -562,8 +633,7 @@
             {
                 Logger.LogWarning(ex, "Failed to navigate up from {Path}", _currentPath);
             }
-            
-            // Fallback if unable to determine parent
+
             _currentPath = null;
             _currentItems = null;
             _addressInput = "";
@@ -596,10 +666,20 @@
 
     private async Task LoadDirectoryInternalAsync(string path, bool addToHistory)
     {
-        CancelSearch();
         _isSearchResults = false;
+        CancelSearch();
         _searchInput = "";
-        
+
+        var requestId = ++_loadRequestId;
+        var previousLoadCts = _loadCts;
+        var loadCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _loadCts = loadCts;
+        if (previousLoadCts != null)
+        {
+            try { previousLoadCts.Cancel(); } catch { }
+            previousLoadCts.Dispose();
+        }
+
         _isLoading = true;
         _errorMessage = null;
         ClearSelection();
@@ -610,12 +690,17 @@
             HttpResponseMessage response;
             if (path.Equals("::RecycleBin::", StringComparison.OrdinalIgnoreCase))
             {
-                response = await Http.GetAsync("api/fileexplorer/recyclebin");
+                response = await Http.GetAsync("api/fileexplorer/recyclebin", loadCts.Token);
             }
             else
             {
                 var uri = $"api/fileexplorer/list?path={Uri.EscapeDataString(path)}&showHidden={_showHidden}";
-                response = await Http.GetAsync(uri);
+                response = await Http.GetAsync(uri, loadCts.Token);
+            }
+
+            if (requestId != _loadRequestId)
+            {
+                return;
             }
 
             if (response.IsSuccessStatusCode)
@@ -632,44 +717,48 @@
                         _historyIndex = _history.Count - 1;
                     }
                 }
-                
-                var options = new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+
                 if (path.Equals("::RecycleBin::", StringComparison.OrdinalIgnoreCase))
                 {
-                    var rbItems = await response.Content.ReadFromJsonAsync<IEnumerable<RecycleBinItem>>(options);
+                    var rbItems = await response.Content.ReadFromJsonAsync<IEnumerable<RecycleBinItem>>(JsonOptions, loadCts.Token);
                     _currentItems = rbItems?.Select(i => new FileSystemItem(
                         i.Name,
                         i.Id,
-                        FileSystemItemType.File, // Approximation, not great, we'll see
+                        FileSystemItemType.File,
                         i.Size,
                         i.DeletionTime,
                         false,
                         i.OriginalPath,
                         i.DeletionTime
-                    )).ToList();
+                    )).ToList() ?? new List<FileSystemItem>();
                 }
                 else
                 {
-                    var result = await response.Content.ReadFromJsonAsync<WebFileExplorer.Shared.Models.PagedResult<FileSystemItem>>(options);
+                    var result = await response.Content.ReadFromJsonAsync<PagedResult<FileSystemItem>>(JsonOptions, loadCts.Token);
                     var deserialized = result?.Items;
-                    _currentItems = deserialized?.OrderBy(i => i.Type != FileSystemItemType.Folder).ThenBy(i => i.Name).ToList();
+                    _currentItems = deserialized?.OrderBy(i => i.Type != FileSystemItemType.Folder).ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList() ?? new List<FileSystemItem>();
                 }
+
+                if (requestId != _loadRequestId)
+                {
+                    return;
+                }
+
                 _currentPath = path;
                 _addressInput = path;
                 _needsKeyboardRegistration = true;
                 UpdateBreadcrumbs();
-                
-                await SaveStateAsync();
 
+                await SaveStateAsync();
                 await SyncTreeSelectionAsync(path);
 
                 if (_postLoadSelectionPaths.Any() && _currentItems != null)
                 {
                     _selectedItems = _currentItems
-                        .Where(i => _postLoadSelectionPaths.Any(p => 
+                        .Where(i => _postLoadSelectionPaths.Any(p =>
                             string.Equals(p, i.FullPath, StringComparison.OrdinalIgnoreCase)))
                         .ToList();
-                    
+
                     if (_selectedItems.Any())
                     {
                         _focusedItem = _selectedItems.First();
@@ -684,20 +773,17 @@
                     if (prop != null)
                     {
                         if (_pendingSortOrder == 1)
+                        {
                             _currentItems = _currentItems.OrderBy(x => prop.GetValue(x)).ToList();
+                            _appliedSortProperty = _pendingSortProperty;
+                            _appliedSortOrder = SortOrder.Ascending;
+                        }
                         else if (_pendingSortOrder == 2)
+                        {
                             _currentItems = _currentItems.OrderByDescending(x => prop.GetValue(x)).ToList();
-                        
-                        try {
-                            if (_dataGrid != null)
-                            {
-                                var col = _dataGrid.ColumnsCollection.FirstOrDefault(c => c.Property == _pendingSortProperty);
-                                if (col != null)
-                                {
-                                    col.SortOrder = _pendingSortOrder == 1 ? Radzen.SortOrder.Ascending : Radzen.SortOrder.Descending;
-                                }
-                            }
-                        } catch { }
+                            _appliedSortProperty = _pendingSortProperty;
+                            _appliedSortOrder = SortOrder.Descending;
+                        }
                     }
                     _pendingSortProperty = null;
                     _pendingSortOrder = null;
@@ -707,59 +793,59 @@
                 {
                     var scrollPos = _pendingScrollPosition.Value;
                     _pendingScrollPosition = null;
-
-                    // Schedule on the renderer so the callback is cancelled when the component
-                    // is disposed (via the linked cancellation token below). Avoids Task.Run fire-
-                    // and-forget that can execute JS interop after navigation.
+                    var selector = GetScrollContainerSelector();
                     var token = _lifetimeCts.Token;
+
                     _ = InvokeAsync(async () =>
                     {
                         try
                         {
                             await Task.Delay(150, token);
                             if (token.IsCancellationRequested) return;
-
-                            if (_viewMode == "List")
-                            {
-                                await JS.InvokeVoidAsync("eval", token, $"var el = document.querySelector('.rz-data-grid-data'); if (el) el.scrollTop = {scrollPos};");
-                            }
-                            else
-                            {
-                                await JS.InvokeVoidAsync("eval", token, $"var el = document.getElementById('file-container'); if (el) el.scrollTop = {scrollPos};");
-                            }
+                            await JS.InvokeVoidAsync("fileExplorer.setScrollTop", token, selector, scrollPos);
                         }
                         catch (OperationCanceledException)
                         {
-                            // Component disposed or navigation occurred — expected.
+                            // Component disposed or navigation occurred.
                         }
                         catch (Exception ex)
                         {
-                            Console.Error.WriteLine($"Scroll restore failed: {ex.Message}");
+                            Logger.LogDebug(ex, "Scroll restore failed.");
                         }
                     });
                 }
             }
             else
             {
-                if (response.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                if (response.StatusCode == HttpStatusCode.Forbidden)
                     _errorMessage = "Access Denied: You are not authorized to access this directory.";
-                else if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                else if (response.StatusCode == HttpStatusCode.NotFound)
                     _errorMessage = "Directory not found.";
-                else if (response.StatusCode == System.Net.HttpStatusCode.NotImplemented && path.Equals("::RecycleBin::", StringComparison.OrdinalIgnoreCase))
+                else if (response.StatusCode == HttpStatusCode.NotImplemented && path.Equals("::RecycleBin::", StringComparison.OrdinalIgnoreCase))
                     _errorMessage = "Recycle Bin is unsupported or unavailable on this system.";
                 else
                     _errorMessage = $"Error: {response.StatusCode}";
             }
         }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer navigation or component disposal.
+        }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Failed to load directory {Path}", path);
-            _errorMessage = "An unexpected error occurred while loading the directory.";
+            if (requestId == _loadRequestId)
+            {
+                Logger.LogError(ex, "Failed to load directory {Path}", path);
+                _errorMessage = "An unexpected error occurred while loading the directory.";
+            }
         }
         finally
         {
-            _isLoading = false;
-            StateHasChanged();
+            if (requestId == _loadRequestId)
+            {
+                _isLoading = false;
+                StateHasChanged();
+            }
         }
     }
 
@@ -775,7 +861,6 @@
 
         char separator = path.Contains('\\') ? '\\' : '/';
 
-        // Find the matching root node
         TreeNodeObj? rootNode = null;
         foreach (var node in _treeNodes)
         {
@@ -800,23 +885,19 @@
             return;
         }
 
-        // Split path into segments after root
         string relative = targetDir.Substring(rootDir.Length).TrimStart('/', '\\');
-        var segments = relative.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        var segments = relative.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
 
-        // Walk down, loading children at each level
         _expandedNodes.Add(rootNode.Path);
         var currentNode = rootNode;
 
         foreach (var segment in segments)
         {
-            // Ensure children are loaded
             if (!currentNode.ChildrenLoaded)
             {
                 await LoadTreeNodeChildren(currentNode);
             }
 
-            // Find the child matching this segment
             var child = currentNode.Children.FirstOrDefault(c =>
                 c.Name.Equals(segment, StringComparison.OrdinalIgnoreCase));
 
@@ -826,7 +907,6 @@
             currentNode = child;
         }
 
-        // The last expanded node IS the current folder, so just select it (don't expand it unless user does)
         _selectedTreeNode = currentNode;
         StateHasChanged();
     }
@@ -836,16 +916,22 @@
         _breadcrumbs.Clear();
         if (string.IsNullOrEmpty(_currentPath)) return;
 
+        if (IsRecycleBin)
+        {
+            _breadcrumbs.Add(("Recycle Bin", "::RecycleBin::"));
+            return;
+        }
+
         char separator = _currentPath!.Contains('\\') ? '\\' : '/';
-        var parts = _currentPath.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
-        
+        var parts = _currentPath.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+
         var sb = new System.Text.StringBuilder();
-        
-        if (_currentPath.StartsWith("/"))
+
+        if (_currentPath.StartsWith('/'))
         {
             sb.Append('/');
         }
-        
+
         foreach (var part in parts)
         {
             sb.Append(part);
@@ -863,20 +949,21 @@
         while (len >= 1024 && order < _sizes.Length - 1)
         {
             order++;
-            len = len / 1024;
+            len /= 1024;
         }
         return $"{len:0.##} {_sizes[order]}";
     }
 
     private bool IsRecycleBin => _currentPath?.Equals("::RecycleBin::", StringComparison.OrdinalIgnoreCase) == true;
     private bool CanRestore => IsRecycleBin && HasActiveItem;
-    
+    private bool CanEmptyRecycleBin => IsRecycleBin && _allowEmptyRecycleBin;
+
     private async Task RestoreSelected()
     {
         if (!CanRestore) return;
-        
+
         var itemsToRestore = GetActiveItems();
-        
+
         _isLoading = true;
         StateHasChanged();
 
@@ -896,7 +983,7 @@
                     failedCount++;
                 }
             }
-            
+
             if (successCount > 0)
             {
                 NotificationService.Notify(NotificationSeverity.Success, "Restored", $"Successfully restored {successCount} item(s).");
@@ -908,7 +995,7 @@
             }
             else if (successCount == 0)
             {
-                 NotificationService.Notify(NotificationSeverity.Error, "Error", "Failed to restore item(s).");
+                NotificationService.Notify(NotificationSeverity.Error, "Error", "Failed to restore item(s).");
             }
         }
         finally
@@ -920,8 +1007,8 @@
 
     private async Task EmptyRecycleBin()
     {
-        if (!IsRecycleBin) return;
-        
+        if (!CanEmptyRecycleBin) return;
+
         var options = new ConfirmOptions { OkButtonText = "Empty", CancelButtonText = "Cancel" };
         var confirmed = await DialogService.Confirm("Are you sure you want to permanently delete all items in the Recycle Bin?", "Empty Recycle Bin", options);
 
@@ -935,16 +1022,17 @@
             }
             else
             {
-                NotificationService.Notify(NotificationSeverity.Error, "Error", "Failed to empty Recycle Bin.");
+                var error = await TryReadResultAsync(response);
+                NotificationService.Notify(NotificationSeverity.Error, "Error", error?.ErrorMessage ?? "Failed to empty Recycle Bin.");
             }
         }
     }
 
     private bool HasActiveItem => _selectedItems.Count > 0 || _focusedItem != null;
-    private bool CanRename => _selectedItems.Count == 1 || (_selectedItems.Count == 0 && _focusedItem != null);
+    private bool CanRename => !IsRecycleBin && (_selectedItems.Count == 1 || (_selectedItems.Count == 0 && _focusedItem != null));
     private bool CanDelete => HasActiveItem;
-    private bool CanCompress => HasActiveItem;
-    private bool CanExtract => GetSingleZipItem() != null;
+    private bool CanCompress => !IsRecycleBin && HasActiveItem;
+    private bool CanExtract => !IsRecycleBin && GetSingleZipItem() != null;
 
     private List<FileSystemItem> GetActiveItems()
     {
@@ -963,7 +1051,7 @@
 
     private async Task CreateFolderDialog()
     {
-        if (string.IsNullOrEmpty(_currentPath)) return;
+        if (string.IsNullOrEmpty(_currentPath) || IsRecycleBin) return;
 
         var result = await DialogService.OpenAsync("New Folder", ds =>
             @<RadzenStack Gap="1.5rem">
@@ -979,8 +1067,8 @@
         {
             await CreateFolderAsync(fName);
         }
-        
-        _newFolderName = ""; // Reset
+
+        _newFolderName = "";
     }
 
     private string _newFolderName = "";
@@ -992,7 +1080,7 @@
         {
             var uri = $"api/fileexplorer/create-folder?parentPath={Uri.EscapeDataString(_currentPath!)}&folderName={Uri.EscapeDataString(folderName)}";
             var response = await Http.PostAsync(uri, null);
-            
+
             if (response.IsSuccessStatusCode)
             {
                 NotificationService.Notify(NotificationSeverity.Success, "Folder Created", $"'{folderName}' created successfully.");
@@ -1000,7 +1088,7 @@
             }
             else
             {
-                var error = await response.Content.ReadFromJsonAsync<Result<FileSystemItem>>();
+                var error = await TryReadResultAsync<FileSystemItem>(response);
                 NotificationService.Notify(NotificationSeverity.Error, "Error", error?.ErrorMessage ?? "Failed to create folder.");
             }
         }
@@ -1013,7 +1101,7 @@
     private async Task RenameDialog()
     {
         if (!CanRename) return;
-        
+
         var targetItem = _selectedItems.Count == 1 ? _selectedItems[0] : _focusedItem!;
         _renameItemName = targetItem.Name;
 
@@ -1039,7 +1127,7 @@
         {
             var uri = $"api/fileexplorer/rename?path={Uri.EscapeDataString(oldPath)}&newName={Uri.EscapeDataString(newName)}";
             var response = await Http.PutAsync(uri, null);
-            
+
             if (response.IsSuccessStatusCode)
             {
                 NotificationService.Notify(NotificationSeverity.Success, "Item Renamed", $"Renamed to '{newName}'.");
@@ -1047,7 +1135,7 @@
             }
             else
             {
-                var error = await response.Content.ReadFromJsonAsync<Result<FileSystemItem>>();
+                var error = await TryReadResultAsync<FileSystemItem>(response);
                 NotificationService.Notify(NotificationSeverity.Error, "Error", error?.ErrorMessage ?? "Failed to rename item.");
             }
         }
@@ -1080,10 +1168,10 @@
             if (!zName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                 zName += ".zip";
 
-            var destZipPath = CombinePaths(_currentPath!, zName);
+            var destZipPath = ExplorerPath.Combine(_currentPath!, zName);
             var request = new CompressRequest
             {
-                SourcePaths = itemsToCompress.Select(i => i.FullPath),
+                SourcePaths = itemsToCompress.Select(i => i.FullPath).ToList(),
                 DestinationZipPath = destZipPath
             };
 
@@ -1099,7 +1187,7 @@
                 }
                 else
                 {
-                    var error = await response.Content.ReadFromJsonAsync<Result>();
+                    var error = await TryReadResultAsync(response);
                     NotificationService.Notify(NotificationSeverity.Error, "Error", error?.ErrorMessage ?? "Failed to compress files.");
                 }
             }
@@ -1117,10 +1205,12 @@
 
     private async Task ExtractSelected(FileSystemItem? zipItem)
     {
-        if (zipItem == null) return;
+        if (zipItem == null || IsRecycleBin) return;
 
-        var defaultChildFolder = GetFileNameWithoutExtension(zipItem.Name);
-        var destFolderPathInput = CombinePaths(GetDirectoryName(zipItem.FullPath) ?? _currentPath!, defaultChildFolder);
+        var defaultChildFolder = ExplorerPath.GetFileNameWithoutExtension(zipItem.Name);
+        var parentDir = ExplorerPath.GetDirectoryName(zipItem.FullPath);
+        var baseDir = string.IsNullOrEmpty(parentDir) ? _currentPath! : parentDir;
+        var destFolderPathInput = ExplorerPath.Combine(baseDir, defaultChildFolder);
 
         var result = await DialogService.OpenAsync("Extract All", ds =>
             @<RadzenStack Gap="1.5rem">
@@ -1130,9 +1220,9 @@
                     <RadzenButton Icon="folder" Click="@(async () => {
                         var parameters = new Dictionary<string, object?> { { "InitialPath", _currentPath ?? "" } };
                         var picked = await DialogService.OpenAsync<WebFileExplorer.Client.Components.FolderPickerDialog>("Select Destination", parameters, new DialogOptions { Width = "80vw", Height = "80vh", Resizable = true, Draggable = true });
-                        if (picked is string selectedFolder)
+                        if (picked is string selectedFolder && !string.IsNullOrWhiteSpace(selectedFolder))
                         {
-                            destFolderPathInput = CombinePaths(selectedFolder, defaultChildFolder);
+                            destFolderPathInput = ExplorerPath.Combine(selectedFolder, defaultChildFolder);
                             ds.Refresh();
                             StateHasChanged();
                         }
@@ -1152,52 +1242,55 @@
 
     private async Task PerformExtract(string zipPath, string destPath, ConflictResolution resolution)
     {
-            var request = new ExtractRequest
-            {
-                ZipPath = zipPath,
-                DestinationFolderPath = destPath,
-                Resolution = resolution
-            };
+        var request = new ExtractRequest
+        {
+            ZipPath = zipPath,
+            DestinationFolderPath = destPath,
+            Resolution = resolution
+        };
 
-            _isLoading = true;
-            StateHasChanged();
-            try
+        _isLoading = true;
+        StateHasChanged();
+        try
+        {
+            var response = await Http.PostAsJsonAsync("api/fileexplorer/extract", request);
+            if (response.IsSuccessStatusCode)
             {
-                var response = await Http.PostAsJsonAsync("api/fileexplorer/extract", request);
-                if (response.IsSuccessStatusCode)
-                {
-                    NotificationService.Notify(NotificationSeverity.Success, "Extracted", $"Successfully extracted.");
-                    await LoadDirectoryAsync(_currentPath!);
-                }
-                else
-                {
-                    var error = await response.Content.ReadFromJsonAsync<Result>();
-                    var errMsg = error?.ErrorMessage ?? "Failed to extract zip file.";
+                NotificationService.Notify(NotificationSeverity.Success, "Extracted", "Successfully extracted.");
+                await LoadDirectoryAsync(_currentPath!);
+            }
+            else
+            {
+                var error = await TryReadResultAsync(response);
+                var errMsg = error?.ErrorMessage ?? "Failed to extract zip file.";
+                var isConflict = response.StatusCode == HttpStatusCode.Conflict ||
+                                 string.Equals(error?.ErrorCode, ResultErrorCodes.Conflict, StringComparison.OrdinalIgnoreCase) ||
+                                 errMsg.Contains("already exist", StringComparison.OrdinalIgnoreCase);
 
-                    if (resolution == ConflictResolution.None && errMsg.Contains("already exist"))
+                if (resolution == ConflictResolution.None && isConflict)
+                {
+                    _isLoading = false;
+                    StateHasChanged();
+                    var chosenResolution = await ShowConflictResolutionDialog();
+                    if (chosenResolution.HasValue && chosenResolution.Value != ConflictResolution.None)
                     {
-                        _isLoading = false;
-                        StateHasChanged();
-                        var chosenResolution = await ShowConflictResolutionDialog();
-                        if (chosenResolution.HasValue && chosenResolution.Value != ConflictResolution.None)
-                        {
-                            await PerformExtract(zipPath, destPath, chosenResolution.Value);
-                        }
-                        return;
+                        await PerformExtract(zipPath, destPath, chosenResolution.Value);
                     }
-
-                    NotificationService.Notify(NotificationSeverity.Error, "Error", errMsg);
+                    return;
                 }
+
+                NotificationService.Notify(NotificationSeverity.Error, "Error", errMsg);
             }
-            catch (Exception ex)
-            {
-                NotificationService.Notify(NotificationSeverity.Error, "Error", ex.Message);
-            }
-            finally
-            {
-                _isLoading = false;
-                StateHasChanged();
-            }
+        }
+        catch (Exception ex)
+        {
+            NotificationService.Notify(NotificationSeverity.Error, "Error", ex.Message);
+        }
+        finally
+        {
+            _isLoading = false;
+            StateHasChanged();
+        }
     }
 
     private async Task DeleteSelected(bool permanent = false)
@@ -1205,21 +1298,21 @@
         if (!CanDelete) return;
 
         var itemsToDelete = GetActiveItems();
-        
-        var title = permanent ? "Permanently Delete Items" : "Delete Items";
-        var confirmMsg = "";
-        
+
+        var title = permanent || IsRecycleBin ? "Permanently Delete Items" : "Delete Items";
+        string confirmMsg;
+
         if (permanent || IsRecycleBin)
         {
             var word = IsRecycleBin ? "permanently delete" : "delete";
-            confirmMsg = itemsToDelete.Count == 1 
-                ? $"Are you sure you want to {word} '{itemsToDelete[0].Name}'?" 
+            confirmMsg = itemsToDelete.Count == 1
+                ? $"Are you sure you want to {word} '{itemsToDelete[0].Name}'?"
                 : $"Are you sure you want to {word} {itemsToDelete.Count} items?";
         }
         else
         {
-            confirmMsg = itemsToDelete.Count == 1 
-                ? $"Are you sure you want to move '{itemsToDelete[0].Name}' to the Recycle Bin?" 
+            confirmMsg = itemsToDelete.Count == 1
+                ? $"Are you sure you want to move '{itemsToDelete[0].Name}' to the Recycle Bin?"
                 : $"Are you sure you want to move {itemsToDelete.Count} items to the Recycle Bin?";
         }
 
@@ -1271,18 +1364,18 @@
             }
             else
             {
-                var uri = $"api/fileexplorer/delete?path={Uri.EscapeDataString(path)}&permanent={permanent.ToString().ToLower()}";
+                var uri = $"api/fileexplorer/delete?path={Uri.EscapeDataString(path)}&permanent={permanent.ToString().ToLowerInvariant()}";
                 response = await Http.DeleteAsync(uri);
             }
-            
+
             if (response.IsSuccessStatusCode)
             {
                 return true;
             }
             else
             {
-                var error = await response.Content.ReadFromJsonAsync<Result>();
-                NotificationService.Notify(NotificationSeverity.Error, "Delete Failed", error?.ErrorMessage ?? $"Failed to delete '{GetFileName(path)}'.");
+                var error = await TryReadResultAsync(response);
+                NotificationService.Notify(NotificationSeverity.Error, "Delete Failed", error?.ErrorMessage ?? $"Failed to delete '{ExplorerPath.GetFileName(path)}'.");
                 return false;
             }
         }
@@ -1293,20 +1386,19 @@
         }
     }
 
-    private bool CanCut => HasActiveItem;
-    private bool CanCopy => HasActiveItem;
-    private bool CanPaste => !string.IsNullOrEmpty(_currentPath) && Clipboard.Items.Any();
-    private bool CanSelectAll => _currentItems != null && _currentItems.Any();
+    private bool CanCut => !IsRecycleBin && HasActiveItem;
+    private bool CanCopy => !IsRecycleBin && HasActiveItem;
+    private bool CanPaste => !IsRecycleBin && !string.IsNullOrEmpty(_currentPath) && Clipboard.Items.Any();
+    private bool CanSelectAll => _currentItems != null && _currentItems.Count > 0;
 
     private void SelectAllClick()
     {
         if (_currentItems == null) return;
-        var itemsList = _currentItems as IList<FileSystemItem> ?? _currentItems.ToList();
-        SelectAllItems(itemsList);
+        SelectAllItems(_currentItems);
         StateHasChanged();
     }
 
-    private bool IsGhosted(FileSystemItem item) 
+    private bool IsGhosted(FileSystemItem item)
     {
         bool isClipboardCut = Clipboard.IsCut && Clipboard.Items.Any(p => string.Equals(p, item.FullPath, StringComparison.OrdinalIgnoreCase));
         bool isDragged = _draggedItems.Any(p => string.Equals(p, item.FullPath, StringComparison.OrdinalIgnoreCase));
@@ -1315,6 +1407,7 @@
 
     private void CutSelected()
     {
+        if (IsRecycleBin) return;
         var activeItems = GetActiveItems();
         if (!activeItems.Any()) return;
 
@@ -1323,6 +1416,7 @@
 
     private void CopySelected()
     {
+        if (IsRecycleBin) return;
         var activeItems = GetActiveItems();
         if (!activeItems.Any()) return;
 
@@ -1331,38 +1425,43 @@
 
     private async Task PasteItems()
     {
+        if (IsRecycleBin) return;
         await PerformPasteItems(_currentPath ?? string.Empty, Clipboard.IsCut, Clipboard.Items, ConflictResolution.None);
     }
 
     private async Task PerformPasteItems(string destinationPath, bool isCut, IEnumerable<string> sourcePaths, ConflictResolution resolution)
     {
-        if (!sourcePaths.Any() || string.IsNullOrEmpty(destinationPath)) return;
-        
+        var sourceList = sourcePaths.ToList();
+        if (sourceList.Count == 0 || string.IsNullOrEmpty(destinationPath) || destinationPath.Equals("::RecycleBin::", StringComparison.OrdinalIgnoreCase)) return;
+
         _isLoading = true;
         StateHasChanged();
 
         try
         {
-            var request = new ClipboardOperationRequest { 
-                Items = sourcePaths, 
-                DestinationPath = destinationPath, 
+            var request = new ClipboardOperationRequest
+            {
+                Items = sourceList,
+                DestinationPath = destinationPath,
                 Overwrite = resolution == ConflictResolution.Overwrite,
-                Resolution = resolution 
+                Resolution = resolution
             };
             var endpoint = isCut ? "api/fileexplorer/move" : "api/fileexplorer/copy";
-            
+
             var response = await Http.PostAsJsonAsync(endpoint, request);
-            var result = await response.Content.ReadFromJsonAsync<Result>();
+            var result = await TryReadResultAsync(response);
 
             if (response.IsSuccessStatusCode && result != null && result.IsSuccess)
             {
                 if (isCut) Clipboard.Clear();
-                
-                // Re-load the directory and optionally select newly pasted items
-                _postLoadSelectionPaths = sourcePaths.Select(p => 
-                    CombinePaths(destinationPath, GetFileName(p))).ToList();
-                    
-                await LoadDirectoryAsync(_currentPath ?? string.Empty);
+
+                _postLoadSelectionPaths = sourceList.Select(p =>
+                    ExplorerPath.Combine(destinationPath, ExplorerPath.GetFileName(p))).ToList();
+
+                if (!string.IsNullOrEmpty(_currentPath))
+                {
+                    await LoadDirectoryAsync(_currentPath);
+                }
             }
             else
             {
@@ -1372,17 +1471,18 @@
                     errMsg += $" ({result.FailedCount} failed)";
                 }
 
-                if (resolution == ConflictResolution.None && errMsg.Contains("already exists"))
+                var isConflict = response.StatusCode == HttpStatusCode.Conflict ||
+                                 string.Equals(result?.ErrorCode, ResultErrorCodes.Conflict, StringComparison.OrdinalIgnoreCase) ||
+                                 errMsg.Contains("already exists", StringComparison.OrdinalIgnoreCase);
+
+                if (resolution == ConflictResolution.None && isConflict)
                 {
                     _isLoading = false;
                     StateHasChanged();
-                    // Call dialog before reloading
                     var chosenResolution = await ShowConflictResolutionDialog();
                     if (chosenResolution != null)
                     {
-                        // We must reset isLoading while waiting for the nested task, or recursive call is sufficient. Wait, recursive call will handle it, but we already have a finally.
-                        // Actually, we should just let the nested method's finally handle its own state, but ours will run too. It's fine.
-                        await PerformPasteItems(destinationPath, isCut, sourcePaths, chosenResolution.Value);
+                        await PerformPasteItems(destinationPath, isCut, sourceList, chosenResolution.Value);
                         return;
                     }
                 }
@@ -1397,7 +1497,10 @@
                         NotificationService.Notify(NotificationSeverity.Error, "Error Details", errorDetails, 10000D);
                     }
                 }
-                if (result?.SuccessfulCount > 0) await LoadDirectoryAsync(_currentPath ?? string.Empty);
+                if (result?.SuccessfulCount > 0 && !string.IsNullOrEmpty(_currentPath))
+                {
+                    await LoadDirectoryAsync(_currentPath);
+                }
             }
         }
         finally
@@ -1425,6 +1528,8 @@
 
     private void OnDragStart(DragEventArgs e, FileSystemItem item)
     {
+        if (IsRecycleBin) return;
+
         if (!_selectedItems.Contains(item))
         {
             _selectedItems.Clear();
@@ -1440,7 +1545,7 @@
 
     private async Task OnDrop(DragEventArgs e, FileSystemItem targetItem)
     {
-        if (targetItem.Type != FileSystemItemType.Folder || !_draggedItems.Any())
+        if (IsRecycleBin || targetItem.Type != FileSystemItemType.Folder || !_draggedItems.Any())
         {
             _draggedItems.Clear();
             return;
@@ -1467,11 +1572,13 @@
     {
         CancelSearch();
         Clipboard.OnChange -= StateHasChanged;
-        try
+        if (_loadCts != null)
         {
-            _lifetimeCts.Cancel();
+            try { _loadCts.Cancel(); } catch { }
+            _loadCts.Dispose();
+            _loadCts = null;
         }
-        catch { }
+        try { _lifetimeCts.Cancel(); } catch { }
         _lifetimeCts.Dispose();
     }
 
@@ -1482,9 +1589,20 @@
         _lastClickedItem = null;
     }
 
+    private static void InvalidateTreeCache(IEnumerable<TreeNodeObj> nodes)
+    {
+        foreach (var node in nodes)
+        {
+            if (node.Path == "::RecycleBin::") continue;
+            node.ChildrenLoaded = false;
+            InvalidateTreeCache(node.Children);
+        }
+    }
+
     private async Task OnShowHiddenChanged(bool value)
     {
         _showHidden = value;
+        InvalidateTreeCache(_treeNodes);
         await SaveStateAsync();
         if (!string.IsNullOrEmpty(_currentPath))
         {
@@ -1506,22 +1624,28 @@
 
     private async Task OnItemDoubleClick(FileSystemItem item)
     {
+        if (IsRecycleBin) return;
+
         if (item.Type == FileSystemItemType.Folder)
         {
             await LoadDirectoryAsync(item.FullPath);
         }
-        else if (item.Type == FileSystemItemType.File)
+        else if (item.Type == FileSystemItemType.File || item.Type == FileSystemItemType.Archive)
         {
             await PreviewOrDownload(item);
         }
     }
 
-    private static readonly HashSet<string> _previewExtensions = new(StringComparer.OrdinalIgnoreCase) { ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".txt", ".json", ".cs", ".md", ".xml", ".html", ".js", ".css", ".log", ".csv", ".ini", ".conf", ".yml", ".yaml" };
+    private static readonly HashSet<string> _previewExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+        ".txt", ".json", ".cs", ".md", ".xml", ".html", ".js", ".css", ".log", ".csv", ".ini", ".conf", ".yml", ".yaml"
+    };
 
     private async Task PreviewOrDownload(FileSystemItem item)
     {
-        var ext = GetExtension(item.Name);
-        
+        var ext = ExplorerPath.GetExtension(item.Name);
+
         if (_previewExtensions.Contains(ext))
         {
             await ShowPreviewDialogAsync(item);
@@ -1535,7 +1659,7 @@
     private async Task ShowPreviewDialogAsync(FileSystemItem item)
     {
         await DialogService.OpenAsync<PreviewDialog>($"Preview: {item.Name}",
-            new Dictionary<string, object> { { "FilePath", item.FullPath }, { "FileName", item.Name } },
+            new Dictionary<string, object?> { { "FilePath", item.FullPath }, { "FileName", item.Name } },
             new DialogOptions { Width = "80vw", Height = "80vh", Resizable = true, Draggable = true });
     }
 
@@ -1545,7 +1669,7 @@
         await JS.InvokeVoidAsync("open", uri, "_blank");
     }
 
-    private void OnItemClick(Microsoft.AspNetCore.Components.Web.MouseEventArgs args, FileSystemItem item)
+    private void OnItemClick(MouseEventArgs args, FileSystemItem item)
     {
         ApplyMouseSelection(args.CtrlKey, args.ShiftKey, item);
     }
@@ -1555,11 +1679,10 @@
         _focusedItem = item;
 
         if (_currentItems == null) return;
-        var itemsList = _currentItems as IList<FileSystemItem> ?? _currentItems.ToList();
 
-        if (shiftKey && _lastClickedItem != null && itemsList.Contains(_lastClickedItem))
+        if (shiftKey && _lastClickedItem != null && _currentItems.Contains(_lastClickedItem))
         {
-            SelectRange(itemsList, _lastClickedItem, item);
+            SelectRange(_currentItems, _lastClickedItem, item);
             return;
         }
 
@@ -1590,13 +1713,6 @@
     }
 
     private List<TreeNodeObj> _treeNodes = new();
-
-    private bool IsNodeExpanded(object data)
-    {
-        if (data is TreeNodeObj node) return _expandedNodes.Contains(node.Path);
-        return false;
-    }
-
     private TreeNodeObj? _selectedTreeNode;
 
     private async Task OnTreeNodeClick(TreeNodeObj node)
@@ -1631,13 +1747,13 @@
             var response = await Http.GetAsync(uri);
             if (response.IsSuccessStatusCode)
             {
-                var result = await response.Content.ReadFromJsonAsync<WebFileExplorer.Shared.Models.PagedResult<FileSystemItem>>();
+                var result = await response.Content.ReadFromJsonAsync<PagedResult<FileSystemItem>>(JsonOptions);
                 var items = result?.Items;
                 if (items != null)
                 {
                     node.Children = items
                         .Where(i => i.Type == FileSystemItemType.Folder)
-                        .OrderBy(i => i.Name)
+                        .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
                         .Select(d => new TreeNodeObj { Name = d.Name, Path = d.FullPath })
                         .ToList();
                 }
@@ -1650,23 +1766,24 @@
         node.ChildrenLoaded = true;
     }
 
-    private void OnTreeContextMenu(Microsoft.AspNetCore.Components.Web.MouseEventArgs args, TreeNodeObj? nodeObj)
+    private void OnTreeContextMenu(MouseEventArgs args, TreeNodeObj? nodeObj)
     {
         if (nodeObj == null) return;
 
         ClearSelection();
-        
+
+        var isRecycleNode = nodeObj.Path.Equals("::RecycleBin::", StringComparison.OrdinalIgnoreCase);
         var menuItems = new List<ContextMenuItem>
         {
             new ContextMenuItem { Text = "Open", Value = "Open", Icon = "folder_open" }
         };
 
-        if (!nodeObj.IsDrive)
+        if (!nodeObj.IsDrive && !isRecycleNode)
         {
             menuItems.Add(new ContextMenuItem { Text = "Copy Path", Value = "CopyPath", Icon = "content_copy" });
         }
 
-        if (CanPaste)
+        if (!isRecycleNode && Clipboard.Items.Any())
         {
             menuItems.Add(new ContextMenuItem { Text = "Paste", Value = "Paste", Icon = "content_paste" });
         }
@@ -1687,10 +1804,7 @@
                     case "Paste":
                         if (!string.IsNullOrEmpty(nodeObj.Path))
                         {
-                            var oldPath = _currentPath;
-                            _currentPath = nodeObj.Path;
-                            await PasteItems();
-                            _currentPath = oldPath;
+                            await PerformPasteItems(nodeObj.Path, Clipboard.IsCut, Clipboard.Items, ConflictResolution.None);
                         }
                         break;
                 }
@@ -1703,11 +1817,12 @@
         });
     }
 
-    private void OnContainerContextMenu(Microsoft.AspNetCore.Components.Web.MouseEventArgs args)
+    private void OnContainerContextMenu(MouseEventArgs args)
     {
-        // Use a generic context menu for the free space
+        if (IsRecycleBin) return;
+
         ClearSelection();
-        
+
         var menuItems = new List<ContextMenuItem>
         {
             new ContextMenuItem { Text = "Paste", Value = "Paste", Icon = "content_paste", Disabled = !CanPaste },
@@ -1737,14 +1852,14 @@
     {
         if (args.Data != null)
         {
-            args.Attributes.Add("onclick", Microsoft.AspNetCore.Components.EventCallback.Factory.Create<Microsoft.AspNetCore.Components.Web.MouseEventArgs>(this, e => ApplyMouseSelection(e.CtrlKey, e.ShiftKey, args.Data)));
-            args.Attributes.Add("oncontextmenu", Microsoft.AspNetCore.Components.EventCallback.Factory.Create<Microsoft.AspNetCore.Components.Web.MouseEventArgs>(this, e => OnContextMenu(e, args.Data)));
+            args.Attributes.Add("onclick", EventCallback.Factory.Create<MouseEventArgs>(this, e => ApplyMouseSelection(e.CtrlKey, e.ShiftKey, args.Data)));
+            args.Attributes.Add("oncontextmenu", EventCallback.Factory.Create<MouseEventArgs>(this, e => OnContextMenu(e, args.Data)));
             args.Attributes.Add("oncontextmenu:preventDefault", true);
             args.Attributes.Add("oncontextmenu:stopPropagation", true);
         }
     }
 
-    private void OnContextMenu(Microsoft.AspNetCore.Components.Web.MouseEventArgs args, FileSystemItem item)
+    private void OnContextMenu(MouseEventArgs args, FileSystemItem item)
     {
         if (!_selectedItems.Contains(item))
         {
@@ -1753,6 +1868,33 @@
             _focusedItem = item;
             _lastClickedItem = item;
             StateHasChanged();
+        }
+
+        if (IsRecycleBin)
+        {
+            var rbMenuItems = new List<ContextMenuItem>
+            {
+                new ContextMenuItem { Text = "Restore", Value = "Restore", Icon = "restore", Disabled = !CanRestore },
+                new ContextMenuItem { Text = "Delete Permanently", Value = "Delete", Icon = "delete_forever", Disabled = !CanDelete }
+            };
+
+            ContextMenuService.Open(args, rbMenuItems, async (MenuItemEventArgs e) =>
+            {
+                try
+                {
+                    switch (e.Value?.ToString())
+                    {
+                        case "Restore": await RestoreSelected(); break;
+                        case "Delete": await DeleteSelected(true); break;
+                    }
+                    ContextMenuService.Close();
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(ex, "Error executing Recycle Bin context menu action.");
+                }
+            });
+            return;
         }
 
         var menuItems = new List<ContextMenuItem>
@@ -1766,7 +1908,7 @@
             new ContextMenuItem { Text = "Rename", Value = "Rename", Icon = "edit", Disabled = !CanRename },
             new ContextMenuItem { Text = "Delete", Value = "Delete", Icon = "delete", Disabled = !CanDelete },
             new ContextMenuItem { Text = "Compress to ZIP file", Value = "Compress", Icon = "folder_zip" },
-            new ContextMenuItem { Text = "Extract All", Value = "Extract", Icon = "unarchive", Disabled = !(item.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) },
+            new ContextMenuItem { Text = "Extract All", Value = "Extract", Icon = "unarchive", Disabled = !item.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) },
             new ContextMenuItem { Text = "Properties", Value = "Properties", Icon = "info" }
         };
 
@@ -1798,7 +1940,7 @@
         });
     }
 
-    private async Task OnKeyDown(Microsoft.AspNetCore.Components.Web.KeyboardEventArgs args)
+    private async Task OnKeyDown(KeyboardEventArgs args)
     {
         var key = args.Key ?? string.Empty;
         if (string.IsNullOrEmpty(key)) return;
@@ -1817,7 +1959,10 @@
 
         if ((args.CtrlKey && (KeyEquals(key, "f") || KeyEquals(key, "e"))) || KeyEquals(key, "f3"))
         {
-            await FocusExplorerInputAsync("search-input");
+            if (!IsRecycleBin)
+            {
+                await FocusExplorerInputAsync("search-input");
+            }
             return;
         }
 
@@ -1871,7 +2016,7 @@
 
         if (_currentItems == null) return;
 
-        var itemsList = _currentItems as IList<FileSystemItem> ?? _currentItems.ToList();
+        var itemsList = _currentItems;
 
         if (args.CtrlKey && KeyEquals(key, "a"))
         {
@@ -1883,11 +2028,11 @@
         {
             if (_focusedItem != null)
             {
-                OnContextMenu(new Microsoft.AspNetCore.Components.Web.MouseEventArgs(), _focusedItem);
+                OnContextMenu(new MouseEventArgs(), _focusedItem);
             }
             else
             {
-                OnContainerContextMenu(new Microsoft.AspNetCore.Components.Web.MouseEventArgs());
+                OnContainerContextMenu(new MouseEventArgs());
             }
             return;
         }
@@ -1918,10 +2063,13 @@
 
         if (args.AltKey && KeyEquals(key, "enter"))
         {
-            var item = _selectedItems.FirstOrDefault() ?? _focusedItem;
-            if (item != null)
+            if (!IsRecycleBin)
             {
-                await ShowPropertiesDialogAsync(item);
+                var item = _selectedItems.FirstOrDefault() ?? _focusedItem;
+                if (item != null)
+                {
+                    await ShowPropertiesDialogAsync(item);
+                }
             }
             return;
         }
@@ -1969,14 +2117,15 @@
 
         if (key.Length == 1 && !args.CtrlKey && !args.AltKey && !args.MetaKey && !string.IsNullOrWhiteSpace(key))
         {
-            if ((DateTime.Now - _lastTypeTime).TotalMilliseconds > 1000)
+            var nowUtc = DateTime.UtcNow;
+            if ((nowUtc - _lastTypeTimeUtc).TotalMilliseconds > 1000)
             {
                 _typeBuffer = "";
             }
-            _typeBuffer += key.ToLowerInvariant();
-            _lastTypeTime = DateTime.Now;
+            _typeBuffer += key;
+            _lastTypeTimeUtc = nowUtc;
 
-            var match = itemsList.FirstOrDefault(item => item.Name.ToLowerInvariant().StartsWith(_typeBuffer));
+            var match = itemsList.FirstOrDefault(item => item.Name.StartsWith(_typeBuffer, StringComparison.OrdinalIgnoreCase));
             if (match != null)
             {
                 SelectOnly(match);
@@ -2040,7 +2189,7 @@
         _lastClickedItem = _focusedItem;
     }
 
-    private void MoveKeyboardFocus(Microsoft.AspNetCore.Components.Web.KeyboardEventArgs args, IList<FileSystemItem> itemsList, string key)
+    private void MoveKeyboardFocus(KeyboardEventArgs args, IList<FileSystemItem> itemsList, string key)
     {
         if (_focusedItem == null || !itemsList.Contains(_focusedItem))
         {
@@ -2107,12 +2256,15 @@
         }
     }
 
-    private static readonly HashSet<string> _imageExtensions = new(StringComparer.OrdinalIgnoreCase) { ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg" };
+    private static readonly HashSet<string> _imageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"
+    };
 
     private bool IsImageFile(FileSystemItem item)
     {
         if (item.Type != FileSystemItemType.File) return false;
-        var ext = GetExtension(item.Name);
+        var ext = ExplorerPath.GetExtension(item.Name);
         return _imageExtensions.Contains(ext);
     }
 
@@ -2130,69 +2282,55 @@
         return "icon-file";
     }
 
-    private string GetFileName(string path)
+    private static async Task<Result?> TryReadResultAsync(HttpResponseMessage response)
     {
-        if (string.IsNullOrEmpty(path)) return path;
-        int lastSlash = Math.Max(path.LastIndexOf('/'), path.LastIndexOf('\\'));
-        return lastSlash >= 0 ? path.Substring(lastSlash + 1) : path;
+        try
+        {
+            return await response.Content.ReadFromJsonAsync<Result>(JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
-    private string GetDirectoryName(string path)
+    private static async Task<Result<T>?> TryReadResultAsync<T>(HttpResponseMessage response)
     {
-        if (string.IsNullOrEmpty(path)) return string.Empty;
-        var normalized = path.TrimEnd('/', '\\');
-        int lastSlash = Math.Max(normalized.LastIndexOf('/'), normalized.LastIndexOf('\\'));
-        if (lastSlash <= 0) return string.Empty;
-        if (lastSlash == 2 && normalized[1] == ':') return normalized.Substring(0, 3);
-        return normalized.Substring(0, lastSlash);
-    }
-
-    private string CombinePaths(string path1, string path2)
-    {
-        if (string.IsNullOrEmpty(path1)) return path2;
-        if (string.IsNullOrEmpty(path2)) return path1;
-        var p1 = path1.TrimEnd('/', '\\');
-        var p2 = path2.TrimStart('/', '\\');
-        char sep = p1.Contains('\\') ? '\\' : '/';
-        return p1 + sep + p2;
-    }
-
-    private string GetFileNameWithoutExtension(string path)
-    {
-        var fileName = GetFileName(path);
-        int lastDot = fileName.LastIndexOf('.');
-        return lastDot > 0 ? fileName.Substring(0, lastDot) : fileName;
-    }
-
-    private string GetExtension(string path)
-    {
-        var fileName = GetFileName(path);
-        int lastDot = fileName.LastIndexOf('.');
-        return lastDot >= 0 ? fileName.Substring(lastDot) : string.Empty;
+        try
+        {
+            return await response.Content.ReadFromJsonAsync<Result<T>>(JsonOptions);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private async Task ShowPropertiesDialogAsync(FileSystemItem item)
     {
+        if (IsRecycleBin) return;
+
         try
         {
             var targetItems = _selectedItems.Contains(item) ? _selectedItems.ToList() : new List<FileSystemItem> { item };
             if (!targetItems.Any()) return;
 
-            string uri = "api/fileexplorer/properties";
-            Result<FileProperties>? responseResult;
+            const string uri = "api/fileexplorer/properties";
+            HttpResponseMessage response;
 
             if (targetItems.Count == 1)
             {
                 var queryUri = $"{uri}?path={Uri.EscapeDataString(targetItems[0].FullPath)}";
-                responseResult = await Http.GetFromJsonAsync<Result<FileProperties>>(queryUri);
+                response = await Http.GetAsync(queryUri);
             }
             else
             {
-                var response = await Http.PostAsJsonAsync(uri, targetItems.Select(i => i.FullPath).ToArray());
-                responseResult = await response.Content.ReadFromJsonAsync<Result<FileProperties>>();
+                response = await Http.PostAsJsonAsync(uri, targetItems.Select(i => i.FullPath).ToArray());
             }
 
-            if (responseResult != null && responseResult.IsSuccess && responseResult.Value != null)
+            var responseResult = await TryReadResultAsync<FileProperties>(response);
+
+            if (response.IsSuccessStatusCode && responseResult != null && responseResult.IsSuccess && responseResult.Value != null)
             {
                 var props = responseResult.Value;
                 await DialogService.OpenAsync("Properties", ds =>
@@ -2223,19 +2361,19 @@
                         <div style="margin-bottom: 8px;"><strong>Attributes:</strong></div>
                         <div style="margin-left: 10px;">
                             <div style="margin-bottom: 4px;">
-                                <RadzenCheckBox Value=@(props.IsReadOnly ?? false) Disabled="true" TriState="true" />
+                                <RadzenCheckBox TValue="bool?" Value="@props.IsReadOnly" Disabled="true" TriState="true" />
                                 <span class="ms-2">Read-only @(props.IsReadOnly == null ? "(Mixed)" : "")</span>
                             </div>
                             <div style="margin-bottom: 4px;">
-                                <RadzenCheckBox Value=@(props.IsHidden ?? false) Disabled="true" TriState="true" />
+                                <RadzenCheckBox TValue="bool?" Value="@props.IsHidden" Disabled="true" TriState="true" />
                                 <span class="ms-2">Hidden @(props.IsHidden == null ? "(Mixed)" : "")</span>
                             </div>
                             <div style="margin-bottom: 4px;">
-                                <RadzenCheckBox Value=@(props.IsSystem ?? false) Disabled="true" TriState="true" />
+                                <RadzenCheckBox TValue="bool?" Value="@props.IsSystem" Disabled="true" TriState="true" />
                                 <span class="ms-2">System @(props.IsSystem == null ? "(Mixed)" : "")</span>
                             </div>
                             <div style="margin-bottom: 20px;">
-                                <RadzenCheckBox Value=@(props.IsArchive ?? false) Disabled="true" TriState="true" />
+                                <RadzenCheckBox TValue="bool?" Value="@props.IsArchive" Disabled="true" TriState="true" />
                                 <span class="ms-2">Archive @(props.IsArchive == null ? "(Mixed)" : "")</span>
                             </div>
                         </div>
@@ -2258,8 +2396,3 @@
         }
     }
 }
-
-
-
-
-

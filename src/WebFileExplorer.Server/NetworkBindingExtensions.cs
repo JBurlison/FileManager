@@ -8,12 +8,7 @@ namespace WebFileExplorer.Server.Configuration;
 
 public static class NetworkBindingExtensions
 {
-    private const string NetworkBindingSection = "NetworkBinding";
-    private const string AllowedPrefixKey = NetworkBindingSection + ":AllowedPrefix";
-    private const string AllowedPrefixesKey = NetworkBindingSection + ":AllowedPrefixes";
-    private const string PortKey = NetworkBindingSection + ":Port";
-
-    public static ConfigureWebHostBuilder ConfigureNetworkBindings(
+    public static string[] ConfigureNetworkBindings(
         this ConfigureWebHostBuilder builder,
         IConfiguration configuration,
         bool isDevelopment)
@@ -21,33 +16,53 @@ public static class NetworkBindingExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(configuration);
 
-        var allowedPrefixes = GetAllowedPrefixes(configuration);
+        var allowedPrefixes = NetworkBindingConfiguration.GetAllowedPrefixes(configuration);
         var allowList = new IpAllowList(allowedPrefixes);
-        var port = configuration.GetValue<int?>(PortKey) ?? 5000;
+        var port = configuration.GetValue<int?>(NetworkBindingConfiguration.PortKey) ?? 5000;
 
-        if (TryFindBindingAddress(allowList, out var bindingAddress))
+        var bindingAddresses = FindBindingAddresses(allowList);
+        if (bindingAddresses.Count > 0)
         {
-            builder.UseUrls($"http://{bindingAddress}:{port}");
-            return builder;
+            var urls = bindingAddresses
+                .Select(addr => FormatHttpUrl(addr, port))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            builder.UseUrls(urls);
+            return urls;
         }
 
         if (isDevelopment)
         {
-            builder.UseUrls($"http://127.0.0.1:{port}");
-            return builder;
+            var fallbackUrl = $"http://127.0.0.1:{port}";
+            builder.UseUrls(fallbackUrl);
+            return [fallbackUrl];
         }
 
         var configuredPrefixes = allowedPrefixes.Length == 0 ? "<none>" : string.Join(", ", allowedPrefixes);
         throw new InvalidOperationException($"FATAL ERROR: No network interfaces matching '{configuredPrefixes}' found. The application strictly requires a configured local network. Shutting down.");
     }
 
-    private static bool TryFindBindingAddress(IpAllowList allowList, out IPAddress bindingAddress)
+    internal static string FormatHttpUrl(IPAddress address, int port)
     {
-        bindingAddress = IPAddress.None;
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            // Strip any IPv6 link-local scope id before formatting bracketed URL literal.
+            var cleanBytes = address.GetAddressBytes();
+            var cleanIp = new IPAddress(cleanBytes);
+            return $"http://[{cleanIp}]:{port}";
+        }
+
+        return $"http://{address}:{port}";
+    }
+
+    private static List<IPAddress> FindBindingAddresses(IpAllowList allowList)
+    {
+        var nonLoopback = new List<IPAddress>();
+        var loopback = new List<IPAddress>();
 
         if (allowList.IsEmpty)
         {
-            return false;
+            return nonLoopback;
         }
 
         foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
@@ -66,31 +81,24 @@ public static class NetworkBindingExtensions
                     continue;
                 }
 
-                if (allowList.Matches(address))
+                if (!allowList.Matches(address))
                 {
-                    bindingAddress = address;
-                    return true;
+                    continue;
+                }
+
+                if (IPAddress.IsLoopback(address))
+                {
+                    loopback.Add(address);
+                }
+                else
+                {
+                    nonLoopback.Add(address);
                 }
             }
         }
 
-        return false;
-    }
-
-    private static string[] GetAllowedPrefixes(IConfiguration configuration)
-    {
-        var prefix = configuration[AllowedPrefixKey];
-        if (!string.IsNullOrWhiteSpace(prefix))
-        {
-            return [prefix];
-        }
-
-        var prefixes = configuration.GetSection(AllowedPrefixesKey).Get<string[]>();
-        if (prefixes is { Length: > 0 })
-        {
-            return prefixes.Where(prefix => !string.IsNullOrWhiteSpace(prefix)).ToArray();
-        }
-
-        return string.IsNullOrWhiteSpace(prefix) ? [] : [prefix];
+        // Prefer non-loopback LAN interfaces first while still binding all matching addresses.
+        nonLoopback.AddRange(loopback);
+        return nonLoopback;
     }
 }

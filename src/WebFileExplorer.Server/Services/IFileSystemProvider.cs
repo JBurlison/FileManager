@@ -47,7 +47,7 @@ public interface IFileSystemProvider
     /// </summary>
     Task<Result> MoveAsync(IEnumerable<string> items, string destinationPath, ConflictResolution resolution = ConflictResolution.None, System.Threading.CancellationToken cancellationToken = default);
 
-    Task<FileProperties> GetPropertiesAsync(IEnumerable<string> paths, System.Threading.CancellationToken cancellationToken = default);
+    Task<FileProperties?> GetPropertiesAsync(IEnumerable<string> paths, System.Threading.CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Gets a stream for reading a file.

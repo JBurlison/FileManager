@@ -1,13 +1,19 @@
 @using WebFileExplorer.Shared.Models
+@using WebFileExplorer.Shared.Utilities
 @using System.Net.Http.Json
 @inject HttpClient Http
 @inject DialogService DialogService
 
 <RadzenStack Gap="1rem">
     <div class="d-flex align-items-center mb-2">
-        <RadzenButton Icon="arrow_upward" Click="@NavigateUp" Class="rz-mr-2" Size="ButtonSize.Small" title="Up" />
+        <RadzenButton Icon="arrow_upward" Click="@NavigateUp" Disabled="@(string.IsNullOrEmpty(_currentPath))" Class="rz-mr-2" Size="ButtonSize.Small" title="Up" />
         <RadzenTextBox @bind-Value="@_currentPath" style="flex: 1" Disabled="true" />
     </div>
+
+    @if (!string.IsNullOrEmpty(_errorMessage))
+    {
+        <RadzenAlert AlertStyle="AlertStyle.Warning" AllowClose="true" ShowIcon="true">@_errorMessage</RadzenAlert>
+    }
 
     @if (_isLoading)
     {
@@ -32,7 +38,7 @@
     }
 
     <RadzenStack Orientation="Orientation.Horizontal" Gap="0.5rem" JustifyContent="JustifyContent.End">
-        <RadzenButton Text="Select Current" Click="@(() => DialogService.Close(_currentPath))" ButtonStyle="ButtonStyle.Primary" Style="width: 150px" />
+        <RadzenButton Text="Select Current" Click="@(() => DialogService.Close(_currentPath))" ButtonStyle="ButtonStyle.Primary" Style="width: 150px" Disabled="@(string.IsNullOrEmpty(_currentPath))" />
         <RadzenButton Text="Select Highlighted" Click="@(() => DialogService.Close(_selectedItems.FirstOrDefault()?.FullPath ?? _currentPath))" ButtonStyle="ButtonStyle.Primary" Style="width: 150px" Disabled="@(!_selectedItems.Any())" />
         <RadzenButton Text="Cancel" Click="@(() => DialogService.Close(null))" ButtonStyle="ButtonStyle.Light" Style="width: 100px" />
     </RadzenStack>
@@ -45,6 +51,7 @@
     private List<FileSystemItem> _folders = new();
     private IList<FileSystemItem> _selectedItems = new List<FileSystemItem>();
     private bool _isLoading = false;
+    private string? _errorMessage;
 
     protected override async Task OnInitializedAsync()
     {
@@ -54,6 +61,7 @@
     private async Task LoadDirectoryAsync(string path)
     {
         _isLoading = true;
+        _errorMessage = null;
         _currentPath = path ?? string.Empty;
         _selectedItems.Clear();
         _folders = new List<FileSystemItem>();
@@ -62,13 +70,12 @@
         {
             if (string.IsNullOrEmpty(_currentPath))
             {
-                // No path yet — show authorized roots.
                 var roots = await Http.GetFromJsonAsync<List<DriveItem>>("api/fileexplorer/roots");
                 if (roots != null)
                 {
                     _folders = roots
                         .Select(r => new FileSystemItem(r.Name, r.RootDirectory, FileSystemItemType.Folder, 0, DateTime.MinValue, false))
-                        .OrderBy(x => x.Name)
+                        .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
                         .ToList();
                 }
                 return;
@@ -84,14 +91,18 @@
                 {
                     _folders = result.Items
                         .Where(x => x.Type == FileSystemItemType.Folder)
-                        .OrderBy(x => x.Name)
+                        .OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
                         .ToList();
                 }
             }
+            else
+            {
+                _errorMessage = $"Unable to load folder ({(int)response.StatusCode} {response.StatusCode}).";
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore — dialog stays usable even if a listing fails.
+            _errorMessage = $"Unable to load folder: {ex.Message}";
         }
         finally
         {
@@ -106,16 +117,12 @@
             return;
         }
 
-        string? parent = null;
-        try
+        var parent = ExplorerPath.GetDirectoryName(_currentPath);
+        if (string.Equals(parent, _currentPath, StringComparison.OrdinalIgnoreCase))
         {
-            parent = System.IO.Path.GetDirectoryName(_currentPath);
-        }
-        catch
-        {
-            parent = null;
+            parent = string.Empty;
         }
 
-        await LoadDirectoryAsync(parent ?? string.Empty);
+        await LoadDirectoryAsync(parent);
     }
 }

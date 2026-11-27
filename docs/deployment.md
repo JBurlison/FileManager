@@ -2,46 +2,55 @@
 
 ## Network Configuration
 
-The Web File Explorer application enforces strict network binding to explicitly configured `10.0.0.x` networks for security reasons.
+Web File Explorer enforces strict network binding and IP allow-listing so that it is only reachable from explicitly configured private subnets or addresses.
 
-### Configuring the Allowed Local IP Prefix
+### Configuring Allowed Networks
 
-By default, the server binds to interfaces with the `10.` prefix. In production, this must be correctly mapped to your local `10.x.x.x` subnet.
+Configure `NetworkBinding:AllowedPrefixes` (or the legacy single `NetworkBinding:AllowedPrefix` key) in `appsettings.json`, environment variables, or another ASP.NET Core configuration provider. Supported formats:
 
-You configure the prefix in your `appsettings.json`, environment variables, or other ASP.NET Core configuration providers:
+- **CIDR notation** (recommended): `"10.0.0.0/24"`, `"192.168.1.0/24"`, `"fe80::/10"`
+- **Exact IP literal**: `"10.0.0.15"`, `"127.0.0.1"`
+- **Delimiter-terminated legacy prefix**: `"10.0.0."`, `"192.168.1."`
 
 ```json
 {
   "NetworkBinding": {
-    "AllowedPrefix": "10.0.0.",
+    "AllowedPrefixes": ["10.0.0.0/24", "192.168.1.0/24"],
     "Port": 5000
+  },
+  "Explorer": {
+    "AuthorizedRoots": [
+      "C:\\Shared"
+    ],
+    "AllowEmptyRecycleBin": false,
+    "MaxExtractSizeBytes": 2147483648,
+    "MaxExtractEntries": 10000
   }
 }
 ```
 
-Or via environment variable:
+Or via environment variables:
+
 ```
-NetworkBinding__AllowedPrefix=10.0.0.
+NetworkBinding__AllowedPrefixes__0=10.0.0.0/24
+NetworkBinding__Port=5000
+Explorer__AuthorizedRoots__0=C:\Shared
+Explorer__AllowEmptyRecycleBin=false
 ```
 
 ### Finding the Effective Listening Address
 
-When the application starts, it scans for network interfaces matching the `NetworkBinding:AllowedPrefix` configuration value.
+At startup, the server scans active (`Up`) network interfaces matching the allow-list (preferring non-loopback interfaces) and logs the bound URLs:
 
-To verify the effective listening address:
-1. Start the application.
-2. Observe the console output or the application log (e.g., standard out, file logs).
-3. Look for the message: `Binding to allowed local address: {IP}:{Port}`.
-
-For example:
 ```
-info: WebFileExplorer.Server.Program[0]
-      Binding to allowed local address: 10.0.0.15:5000
+info: WebFileExplorer.Server[0]
+      Binding to allowed local address(es): http://10.0.0.15:5000
 ```
 
-If no interfaces match the prefix, the application will forcefully terminate during startup with a `InvalidOperationException`:
-`FATAL ERROR: No network interfaces matching '10.0.0.' found. The application strictly requires a local 10.0.0.x network. Shutting down.`
+In `Production`, if no active interface matches the configured allow-list, startup terminates with an `InvalidOperationException`. In `Development`, it falls back to `http://127.0.0.1:{Port}` and permits loopback requests.
 
 ### Application Layer Enforcement
 
-Even if an external reverse proxy maps requests to this IP, the application enforces a strict source address check on `Connection.RemoteIpAddress`. Requests with an originating IP address that does not start with the configured prefix will result in an HTTP `403 Forbidden` response and an associated warning log.
+- **IP Allow-List (`AllowedIPMiddleware`):** Enforces source IP matching on `Connection.RemoteIpAddress` before serving static Blazor WebAssembly assets or API responses. Non-matching clients receive HTTP `403 Forbidden`.
+- **Cross-Site Protection (`SameOriginCsrfMiddleware`):** Rejects state-mutating browser requests (`POST`, `PUT`, `DELETE`, `PATCH`) whose `Sec-Fetch-Site` is `cross-site` or whose `Origin` header does not match the server host and port.
+- **Authorized Roots & Recycle Bin Scoping:** All filesystem operations—including soft-deletes, Recycle Bin listing, restore, and per-item permanent delete—are restricted to `Explorer:AuthorizedRoots` (with full-path symlink/junction resolution). Emptying the global Recycle Bin is disabled by default unless `Explorer:AllowEmptyRecycleBin` is explicitly set to `true`.
